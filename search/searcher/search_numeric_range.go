@@ -88,9 +88,31 @@ func NewNumericRangeSearcher(ctx context.Context, indexReader index.IndexReader,
 	} else {
 		terms = termRanges.Enumerate(isIndexed)
 	}
+
+	// A scoreless range over several terms becomes one "unadorned"
+	// disjunction (see newDisjunctionSearcher). When the dictionary can, let
+	// it build that union per segment directly, instead of a term searcher
+	// per term that is then optimized away.
+	var unadorned index.TermFieldReader
+	if len(terms) > 1 && !tooManyClauses(len(terms)) &&
+		optionsDisjunctionOptimizable(options) && !disjunctionOverKNN(ctx) {
+		if u, ok := fieldDict.(unadornedTermsReader); ok {
+			unadorned, err = u.UnadornedTermsReader(ctx, terms)
+			if err != nil {
+				if fd, ok := fieldDict.(index.FieldDict); ok {
+					_ = fd.Close()
+				}
+				return nil, err
+			}
+		}
+	}
+
 	if fieldDict != nil {
 		if fd, ok := fieldDict.(index.FieldDict); ok {
 			if err = fd.Close(); err != nil {
+				if unadorned != nil {
+					_ = unadorned.Close()
+				}
 				return nil, err
 			}
 		}
@@ -127,8 +149,38 @@ func NewNumericRangeSearcher(ctx context.Context, indexReader index.IndexReader,
 		search.RecordSearchCost(ctx, search.AddM, dictBytesRead)
 	}
 
+	if unadorned != nil {
+		// as optimizeCompositeSearcher builds it
+		s, err := newTermSearcherFromReader(ctx, indexReader, unadorned,
+			[]byte("disjunction:unadorned"), "*", 1.0, options)
+		if err != nil {
+			_ = unadorned.Close()
+			return nil, err
+		}
+		return s, nil
+	}
+
 	return NewMultiTermSearcherBytes(ctx, indexReader, terms, field,
 		boost, options, true)
+}
+
+// unadornedTermsReader is implemented by field dictionaries that can build,
+// for a set of terms, the term field reader that the "disjunction:unadorned"
+// optimization would produce from one term searcher per term (scorch's
+// IndexSnapshotFieldDict). It returns nil, nil when it can't, and the caller
+// builds the term searchers.
+type unadornedTermsReader interface {
+	UnadornedTermsReader(ctx context.Context, terms [][]byte) (index.TermFieldReader, error)
+}
+
+// disjunctionOverKNN reports whether newDisjunctionSearcher would skip the
+// unadorned optimization for ctx.
+func disjunctionOverKNN(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(search.IncludeScoreBreakdownKey).(bool)
+	return v
 }
 
 func filterCandidateTerms(indexReader index.IndexReader,

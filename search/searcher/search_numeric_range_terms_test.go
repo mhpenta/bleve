@@ -238,7 +238,8 @@ func TestNumericRangeTermsInRanges(t *testing.T) {
 	rng := rand.New(rand.NewSource(seed))
 	ctx := context.Background()
 	opts := search.SearcherOptions{}
-	var checked, oldSkipped, nonEmpty, listedPath int
+	scoreless := search.SearcherOptions{Score: "none"}
+	var checked, oldSkipped, nonEmpty, listedPath, unionPath int
 	for trial := 0; trial < trials; trial++ {
 		ti := buildRangeTestIndex(t, rng, trial%2 == 1)
 		reader, err := ti.idx.Reader()
@@ -344,13 +345,45 @@ func TestNumericRangeTermsInRanges(t *testing.T) {
 			if !reflect.DeepEqual(gotHits, wantHits) {
 				t.Fatalf("%s: hits %v, want %v", desc, gotHits, wantHits)
 			}
+
+			// Scoreless: with several terms, NewNumericRangeSearcher builds
+			// the per-segment union directly (one term searcher started
+			// instead of one per term plus the optimized one). Compare with
+			// the multi-term searcher over the same terms, with and without
+			// scorch's unadorned disjunction optimization.
+			started := termSearchersStarted(t, ti.idx)
+			gotS, err = NewNumericRangeSearcher(ctx, reader, min, max, &incMin, &incMax, "n", 1.0, scoreless)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := termSearchersStarted(t, ti.idx) - started; len(ref) > 1 {
+				if n != 1 {
+					t.Fatalf("%s: %d terms, %d term searchers started; want the direct union", desc, len(ref), n)
+				}
+				unionPath++
+			}
+			gotHits = hitsOf(t, gotS, reader)
+			for _, optimize := range []bool{true, false} {
+				scorch.OptimizeDisjunctionUnadorned = optimize
+				wantS, err = NewMultiTermSearcherBytes(ctx, reader, ref, "n", 1.0, scoreless, true)
+				scorch.OptimizeDisjunctionUnadorned = true
+				if err != nil {
+					t.Fatal(err)
+				}
+				if wantHits = hitsOf(t, wantS, reader); !reflect.DeepEqual(gotHits, wantHits) {
+					t.Fatalf("%s: scoreless hits %v, want %v (unadorned optimization %v)", desc, gotHits, wantHits, optimize)
+				}
+			}
 		}
 		if err = reader.Close(); err != nil {
 			t.Fatal(err)
 		}
 	}
-	t.Logf("checked %d ranges (%d with indexed terms, %d above the listing threshold); old path skipped for %d with more than %d candidates",
-		checked, nonEmpty, listedPath, oldSkipped, maxOldCandidates)
+	t.Logf("checked %d ranges (%d with indexed terms, %d above the listing threshold, %d scoreless with a direct union); old path skipped for %d with more than %d candidates",
+		checked, nonEmpty, listedPath, unionPath, oldSkipped, maxOldCandidates)
+	if unionPath < checked/10 {
+		t.Errorf("only %d of %d ranges took the scoreless direct union", unionPath, checked)
+	}
 	if listedPath < checked/10 || listedPath > checked*9/10 {
 		t.Errorf("%d of %d ranges take the listing path; want both paths well covered", listedPath, checked)
 	}
@@ -405,4 +438,14 @@ func TestNumericRangeSearcherNarrowFloatRange(t *testing.T) {
 	if c := totalCandidates(ranges); c < 1000000 {
 		t.Errorf("expected millions of candidates, got %d", c)
 	}
+}
+
+// termSearchersStarted returns scorch's count of term searchers started.
+func termSearchersStarted(t *testing.T, idx index.Index) uint64 {
+	t.Helper()
+	v, ok := idx.(*scorch.Scorch).StatsMap()["TotTermSearchersStarted"].(uint64)
+	if !ok {
+		t.Fatal("no TotTermSearchersStarted stat")
+	}
+	return v
 }
