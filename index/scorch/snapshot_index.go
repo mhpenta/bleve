@@ -90,6 +90,7 @@ type IndexSnapshot struct {
 
 	m3               sync.RWMutex // bm25 metrics specific - not to interfere with TFR creation
 	fieldCardinality map[string]int
+	fieldLengths     map[string][2]uint64 // field -> {total tokens, docs with field}
 
 	// Stores information about zapx fields that have been
 	// fully deleted (indicated by UpdateFieldInfo.Deleted) or
@@ -245,6 +246,51 @@ func (is *IndexSnapshot) FieldCardinality(field string) (rv int, err error) {
 	rv = fd.Cardinality()
 	is.fieldCardinality[field] = rv
 	return rv, nil
+}
+
+// FieldLengthStats returns the total number of analyzed tokens in field and
+// the number of documents with at least one token in it, summed over all
+// segments of the snapshot. BM25 uses their ratio as the average field
+// length. See SegmentSnapshot.FieldLengthStats for how deletions count.
+func (is *IndexSnapshot) FieldLengthStats(field string) (tokens, docs uint64, err error) {
+	is.m3.RLock()
+	rv, ok := is.fieldLengths[field]
+	is.m3.RUnlock()
+	if ok {
+		return rv[0], rv[1], nil
+	}
+
+	type result struct {
+		tokens, docs uint64
+		err          error
+	}
+	results := make(chan result, len(is.segment))
+	for _, s := range is.segment {
+		go func(s *SegmentSnapshot) {
+			var r result
+			r.tokens, r.docs, r.err = s.FieldLengthStats(field)
+			results <- r
+		}(s)
+	}
+	for range is.segment {
+		r := <-results
+		if r.err != nil && err == nil {
+			err = r.err
+		}
+		tokens += r.tokens
+		docs += r.docs
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+
+	is.m3.Lock()
+	if is.fieldLengths == nil {
+		is.fieldLengths = make(map[string][2]uint64)
+	}
+	is.fieldLengths[field] = [2]uint64{tokens, docs}
+	is.m3.Unlock()
+	return tokens, docs, nil
 }
 
 func (is *IndexSnapshot) FieldDict(field string) (index.FieldDict, error) {

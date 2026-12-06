@@ -374,6 +374,11 @@ func (c *cachedDocs) visitDoc(localDocNum uint64,
 // access to cached metadata values for segments.
 type cachedMeta struct {
 	meta sync.Map
+
+	// fieldLengths caches a *fieldLengthStats per field. The segment is
+	// immutable and cachedMeta is shared by every SegmentSnapshot of it,
+	// so the stats are computed at most once per segment and field.
+	fieldLengths sync.Map
 }
 
 func newCachedMeta() *cachedMeta {
@@ -397,6 +402,78 @@ func (c *cachedMeta) load(field string) (rv interface{}, ok bool) {
 func (c *cachedMeta) contains(field string) bool {
 	_, ok := c.meta.Load(field)
 	return ok
+}
+
+// fieldLengthStats holds, for one field of one segment, the total number
+// of analyzed tokens and the number of documents with at least one token.
+type fieldLengthStats struct {
+	once   sync.Once
+	tokens uint64
+	docs   uint64
+	err    error
+}
+
+// FieldLengthStats returns the total number of analyzed tokens in field and
+// the number of documents with at least one token in it. Like Lucene's
+// sumTotalTermFreq and docCount, both include deleted documents until they
+// are merged away, which keeps the result a property of the immutable
+// segment so that it can be cached.
+func (s *SegmentSnapshot) FieldLengthStats(field string) (tokens, docs uint64, err error) {
+	if s.cachedMeta == nil {
+		return computeFieldLengthStats(s.segment, field)
+	}
+	v, _ := s.cachedMeta.fieldLengths.LoadOrStore(field, &fieldLengthStats{})
+	fls := v.(*fieldLengthStats)
+	fls.once.Do(func() {
+		fls.tokens, fls.docs, fls.err = computeFieldLengthStats(s.segment, field)
+	})
+	if fls.err != nil {
+		// don't cache errors, let a later call retry
+		s.cachedMeta.fieldLengths.CompareAndDelete(field, fls)
+	}
+	return fls.tokens, fls.docs, fls.err
+}
+
+// computeFieldLengthStats walks every postings list of the field, summing
+// term frequencies (which add up to the analyzed field length of each
+// document) and counting the distinct documents seen.
+func computeFieldLengthStats(seg segment.Segment, field string) (tokens, docs uint64, err error) {
+	dict, err := seg.Dictionary(field)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	seen := make([]uint64, (seg.Count()+63)/64)
+	var postings segment.PostingsList
+	var postingsItr segment.PostingsIterator
+
+	dictItr := dict.AutomatonIterator(nil, nil, nil)
+	next, err := dictItr.Next()
+	for err == nil && next != nil {
+		postings, err = dict.PostingsList([]byte(next.Term), nil, postings)
+		if err != nil {
+			return 0, 0, err
+		}
+		postingsItr = postings.Iterator(true, false, false, postingsItr)
+		posting, err2 := postingsItr.Next()
+		for err2 == nil && posting != nil {
+			tokens += posting.Frequency()
+			n := posting.Number()
+			if seen[n/64]&(1<<(n%64)) == 0 {
+				seen[n/64] |= 1 << (n % 64)
+				docs++
+			}
+			posting, err2 = postingsItr.Next()
+		}
+		if err2 != nil {
+			return 0, 0, err2
+		}
+		next, err = dictItr.Next()
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	return tokens, docs, nil
 }
 
 func (s *SegmentSnapshot) Ancestors(docNum uint64, prealloc []index.AncestorID) []index.AncestorID {
