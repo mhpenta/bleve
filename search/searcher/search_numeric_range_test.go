@@ -15,6 +15,7 @@
 package searcher
 
 import (
+	"math"
 	"reflect"
 	"testing"
 
@@ -56,5 +57,27 @@ func TestIncrementBytes(t *testing.T) {
 		if !reflect.DeepEqual(actual, test.out) {
 			t.Errorf("expected %#v, got %#v", test.out, actual)
 		}
+	}
+}
+
+func TestTermRangeEnumerateAllocations(t *testing.T) {
+	// None of the candidates is indexed: only one scratch buffer per range
+	// is allocated (master allocated one slice per candidate).
+	ranges := splitInt64Range(1, math.MaxInt64>>1, 4)
+	none := func([]byte) bool { return false }
+	allocs := testing.AllocsPerRun(10, func() {
+		for _, r := range ranges {
+			if got := r.Enumerate(none); len(got) != 0 {
+				t.Fatal("expected no terms")
+			}
+		}
+	})
+	if allocs > float64(len(ranges)) {
+		t.Errorf("Enumerate allocated %v times for %d ranges", allocs, len(ranges))
+	}
+	// With no filter it still returns distinct slices.
+	all := ranges[0].Enumerate(nil)
+	if len(all) > 1 && &all[0][0] == &all[1][0] {
+		t.Error("Enumerate returned aliased slices")
 	}
 }
