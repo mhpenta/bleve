@@ -250,6 +250,7 @@ func TestNumericRangeScorelessUnionFallbacks(t *testing.T) {
 		"term vectors":              {context.Background(), search.SearcherOptions{Score: "none", IncludeTermVectors: true}, false},
 		"disjunction over kNN":      {context.WithValue(context.Background(), search.IncludeScoreBreakdownKey, true), search.SearcherOptions{Score: "none"}, false},
 		"optimization switched off": {context.Background(), search.SearcherOptions{Score: "none"}, true},
+		"term searcher limit":       {ctxWithTermSearcherLimit(1 << 20), search.SearcherOptions{Score: "none"}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			scorch.OptimizeDisjunctionUnadorned = !tc.off
@@ -265,6 +266,34 @@ func TestNumericRangeScorelessUnionFallbacks(t *testing.T) {
 				t.Errorf("hits %v, direct union %v", a, b)
 			}
 		})
+	}
+}
+
+// TestNumericRangeScorelessUnionTermSearcherLimit checks that a per-search
+// term searcher limit is reached by a scoreless range exactly as by the term
+// searchers the range would build one by one: the direct union is not used,
+// and so does not count as a single searcher.
+func TestNumericRangeScorelessUnionTermSearcherLimit(t *testing.T) {
+	idx, cutoff := unionTestIndex(t)
+	r, err := idx.Reader()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	max := numeric.Int64ToFloat64(cutoff)
+	yes, no := true, false
+	opts := search.SearcherOptions{Score: "none"}
+	s, err := NewNumericRangeSearcher(ctxWithTermSearcherLimit(1), r, nil, &max,
+		&yes, &no, "date", 1, opts)
+	if err == nil {
+		_ = s.Close()
+		t.Fatal("range over several terms should exceed a limit of 1 term searcher")
+	}
+	if !strings.Contains(err.Error(), "TooManyTermSearchers") {
+		t.Fatalf("got %v, want a TooManyTermSearchers error", err)
+	}
+	if s != nil {
+		t.Fatalf("expected a nil search.Searcher alongside the error, got %T", s)
 	}
 }
 
