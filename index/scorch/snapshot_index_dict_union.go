@@ -89,14 +89,7 @@ func (i *IndexSnapshotFieldDict) UnadornedTermsReader(ctx context.Context,
 				bm.AndNot(deleted)
 			}
 		}
-		switch {
-		case bm == nil || bm.IsEmpty():
-			oTFR.iterators[segIdx] = anEmptyPostingsIterator
-		case bm.GetCardinality() == 1:
-			oTFR.iterators[segIdx] = newUnadornedPostingsIteratorFrom1Hit(uint64(bm.Minimum()))
-		default:
-			oTFR.iterators[segIdx] = newUnadornedPostingsIteratorFromBitmap(bm)
-		}
+		oTFR.iterators[segIdx] = unadornedSegmentIterator(bm)
 	}
 
 	// The per-term readers this replaces would have reported the bytes they

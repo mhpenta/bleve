@@ -92,10 +92,11 @@ func NewNumericRangeSearcher(ctx context.Context, indexReader index.IndexReader,
 	// A scoreless range over several terms becomes one "unadorned"
 	// disjunction (see newDisjunctionSearcher). When the dictionary can, let
 	// it build that union per segment directly, instead of a term searcher
-	// per term that is then optimized away.
+	// per term that is then optimized away. (Too many terms is an error
+	// below, as before.)
 	var unadorned index.TermFieldReader
-	if len(terms) > 1 && !tooManyClauses(len(terms)) &&
-		optionsDisjunctionOptimizable(options) && !disjunctionOverKNN(ctx) {
+	if !tooManyClauses(len(terms)) &&
+		unadornedDisjunctionApplies(ctx, len(terms), 0, options) {
 		if u, ok := fieldDict.(unadornedTermsReader); ok {
 			unadorned, err = u.UnadornedTermsReader(ctx, terms)
 			if err != nil {
@@ -171,16 +172,6 @@ func NewNumericRangeSearcher(ctx context.Context, indexReader index.IndexReader,
 // builds the term searchers.
 type unadornedTermsReader interface {
 	UnadornedTermsReader(ctx context.Context, terms [][]byte) (index.TermFieldReader, error)
-}
-
-// disjunctionOverKNN reports whether newDisjunctionSearcher would skip the
-// unadorned optimization for ctx.
-func disjunctionOverKNN(ctx context.Context) bool {
-	if ctx == nil {
-		return false
-	}
-	v, _ := ctx.Value(search.IncludeScoreBreakdownKey).(bool)
-	return v
 }
 
 func filterCandidateTerms(indexReader index.IndexReader,
