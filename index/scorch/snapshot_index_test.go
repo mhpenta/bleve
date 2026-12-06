@@ -3,6 +3,9 @@ package scorch
 import (
 	"testing"
 
+	"github.com/RoaringBitmap/roaring/v2"
+	"github.com/blevesearch/bleve/v2/document"
+	index "github.com/blevesearch/bleve_index_api"
 	"github.com/blevesearch/vellum"
 )
 
@@ -88,3 +91,115 @@ func TestIndexSnapshot_getLevAutomaton(t *testing.T) {
 }
 
 // Add other tests for snapshot_index.go below if needed...
+
+func TestIndexSnapshotFieldLengthStats(t *testing.T) {
+	cfg := CreateConfig("TestIndexSnapshotFieldLengthStats")
+	err := InitTest(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		err := DestroyTest(cfg)
+		if err != nil {
+			t.Log(err)
+		}
+	}()
+
+	analysisQueue := index.NewAnalysisQueue(1)
+	idx, err := NewScorch(Name, cfg, analysisQueue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = idx.Open()
+	if err != nil {
+		t.Fatalf("error opening index: %v", err)
+	}
+	defer func() {
+		err := idx.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}()
+
+	update := func(id, name string) {
+		doc := document.NewDocument(id)
+		doc.AddField(document.NewTextFieldWithAnalyzer("name", []uint64{}, []byte(name), testAnalyzer))
+		err := idx.Update(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot := func() *IndexSnapshot {
+		r, err := idx.Reader()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = r.Close() })
+		return r.(*IndexSnapshot)
+	}
+	check := func(is *IndexSnapshot, field string, expTokens, expDocs uint64) {
+		tokens, docs, err := is.FieldLengthStats(field)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tokens != expTokens || docs != expDocs {
+			t.Fatalf("field %s: expected %d tokens in %d docs, got %d in %d",
+				field, expTokens, expDocs, tokens, docs)
+		}
+	}
+
+	update("1", "a b c")
+	update("2", "a a")
+	check(snapshot(), "name", 5, 2)
+	check(snapshot(), "missing", 0, 0)
+
+	update("3", "w x y z")
+	is2 := snapshot()
+	check(is2, "name", 9, 3)
+
+	// a new snapshot of the same segment, as built by the introducer when a
+	// later batch deletes one of its documents, reuses the cached stats
+	ss := is2.segment[0]
+	tokens, docs, err := ss.FieldLengthStats("name")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cachedStats, ok := ss.cachedMeta.fieldLengths.Load("name")
+	if !ok {
+		t.Fatal("stats not cached")
+	}
+	next := &SegmentSnapshot{
+		id:         ss.id,
+		segment:    ss.segment,
+		deleted:    roaring.BitmapOf(0),
+		cachedMeta: ss.cachedMeta,
+	}
+	tokens2, docs2, err := next.FieldLengthStats("name")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tokens2 != tokens || docs2 != docs {
+		t.Fatalf("expected %d tokens in %d docs, got %d in %d", tokens, docs, tokens2, docs2)
+	}
+	if v, _ := next.cachedMeta.fieldLengths.Load("name"); v != cachedStats {
+		t.Fatal("stats were recomputed")
+	}
+
+	// like Lucene, a deleted document counts until a merge drops it
+	err = idx.Delete("1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	is3 := snapshot()
+	stillPresent := false
+	for _, s := range is3.segment {
+		if s.deleted != nil && !s.deleted.IsEmpty() {
+			stillPresent = true
+		}
+	}
+	if stillPresent {
+		check(is3, "name", 9, 3)
+	} else {
+		check(is3, "name", 6, 2)
+	}
+}
