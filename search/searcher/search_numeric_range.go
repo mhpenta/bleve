@@ -151,33 +151,42 @@ type termRange struct {
 	endTerm   []byte
 }
 
+// Enumerate returns every byte string of len(startTerm) bytes from startTerm
+// to endTerm inclusive (counting in base 256) that passes filter (all of
+// them if filter is nil). It increments one buffer in place and copies only
+// the strings it returns.
 func (t *termRange) Enumerate(filter filterFunc) [][]byte {
 	var rv [][]byte
-	next := t.startTerm
+	next := append([]byte(nil), t.startTerm...)
 	for bytes.Compare(next, t.endTerm) <= 0 {
-		if filter != nil {
-			if filter(next) {
-				rv = append(rv, next)
-			}
-		} else {
-			rv = append(rv, next)
+		if filter == nil || filter(next) {
+			rv = append(rv, append([]byte(nil), next...))
 		}
-		next = incrementBytes(next)
+		if !incrementBytesInPlace(next) {
+			break // wrapped around past 0xff...ff
+		}
 	}
 	return rv
 }
 
+// incrementBytes returns a copy of in plus one, in big-endian base 256.
 func incrementBytes(in []byte) []byte {
-	rv := make([]byte, len(in))
-	copy(rv, in)
-	for i := len(rv) - 1; i >= 0; i-- {
-		rv[i] = rv[i] + 1
-		if rv[i] != 0 {
+	rv := append([]byte(nil), in...)
+	incrementBytesInPlace(rv)
+	return rv
+}
+
+// incrementBytesInPlace adds one to in, a big-endian base-256 number. It
+// returns false if in was all 0xff bytes (and is now all zeros).
+func incrementBytesInPlace(in []byte) bool {
+	for i := len(in) - 1; i >= 0; i-- {
+		in[i]++
+		if in[i] != 0 {
 			// didn't overflow, so stop
-			break
+			return true
 		}
 	}
-	return rv
+	return false
 }
 
 type termRanges []*termRange
