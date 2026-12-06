@@ -158,8 +158,8 @@ func (is *IndexSnapshot) newIndexSnapshotFieldDict(field string,
 	results := make(chan *asynchSegmentResult, len(is.segment))
 	var totalBytesRead uint64
 	var fieldCardinality int64
-	for _, s := range is.segment {
-		go func(s *SegmentSnapshot) {
+	for segIdx, s := range is.segment {
+		go func(segIdx int, s *SegmentSnapshot) {
 			dict, err := s.segment.Dictionary(field)
 			if err != nil {
 				results <- &asynchSegmentResult{err: err}
@@ -169,17 +169,18 @@ func (is *IndexSnapshot) newIndexSnapshotFieldDict(field string,
 				}
 				atomic.AddInt64(&fieldCardinality, int64(dict.Cardinality()))
 				if randomLookup {
-					results <- &asynchSegmentResult{dict: dict}
+					results <- &asynchSegmentResult{dict: dict, index: segIdx}
 				} else {
-					results <- &asynchSegmentResult{dictItr: makeItr(dict)}
+					results <- &asynchSegmentResult{dictItr: makeItr(dict), index: segIdx}
 				}
 			}
-		}(s)
+		}(segIdx, s)
 	}
 
 	var err error
 	rv := &IndexSnapshotFieldDict{
 		snapshot: is,
+		field:    field,
 		cursors:  make([]*segmentDictCursor, 0, len(is.segment)),
 	}
 
@@ -195,13 +196,15 @@ func (is *IndexSnapshot) newIndexSnapshotFieldDict(field string,
 				}
 				if next != nil {
 					rv.cursors = append(rv.cursors, &segmentDictCursor{
-						itr:  asr.dictItr,
-						curr: *next,
+						itr:    asr.dictItr,
+						curr:   *next,
+						segIdx: asr.index,
 					})
 				}
 			} else {
 				rv.cursors = append(rv.cursors, &segmentDictCursor{
-					dict: asr.dict,
+					dict:   asr.dict,
+					segIdx: asr.index,
 				})
 			}
 		}

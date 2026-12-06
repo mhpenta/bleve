@@ -42,9 +42,10 @@ func automatonIteratorOmitCount(dict segment.TermDictionary, a segment.Automaton
 }
 
 type segmentDictCursor struct {
-	dict segment.TermDictionary
-	itr  segment.DictionaryIterator
-	curr index.DictEntry
+	dict   segment.TermDictionary
+	itr    segment.DictionaryIterator
+	curr   index.DictEntry
+	segIdx int // index of the segment in the snapshot
 }
 
 type IndexSnapshotFieldDict struct {
@@ -52,6 +53,7 @@ type IndexSnapshotFieldDict struct {
 	bytesRead   uint64
 
 	snapshot *IndexSnapshot
+	field    string
 	cursors  []*segmentDictCursor
 	entry    index.DictEntry
 }

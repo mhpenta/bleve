@@ -43,15 +43,31 @@ func optionsDisjunctionOptimizable(options search.SearcherOptions) bool {
 	return rv
 }
 
+// disjunctionOverKNN reports whether ctx asks for a disjunction over kNN
+// searchers, which must be optimized with optimizeKNN instead.
+func disjunctionOverKNN(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(search.IncludeScoreBreakdownKey).(bool)
+	return v
+}
+
+// unadornedDisjunctionApplies reports whether a disjunction of n clauses
+// with the given min may be replaced by a single "disjunction:unadorned"
+// term field reader: it needs no freq-norms or term vectors, and min is
+// simple. The index may still decline (scorch.OptimizeDisjunctionUnadorned).
+func unadornedDisjunctionApplies(ctx context.Context, n int, min float64,
+	options search.SearcherOptions) bool {
+	return n > 1 && min <= 1 && optionsDisjunctionOptimizable(options) &&
+		!disjunctionOverKNN(ctx)
+}
+
 func newDisjunctionSearcher(ctx context.Context, indexReader index.IndexReader,
 	qsearchers []search.Searcher, min float64, options search.SearcherOptions,
 	limit bool) (search.Searcher, error) {
 
-	var disjOverKNN bool
-	if ctx != nil {
-		disjOverKNN, _ = ctx.Value(search.IncludeScoreBreakdownKey).(bool)
-	}
-	if disjOverKNN {
+	if disjunctionOverKNN(ctx) {
 		// The KNN Searcher optimization is a necessary pre-req for the KNN Searchers,
 		// not an optional optimization like for, say term searchers.
 		// It's an optimization to repeat search an open vector index when applicable,
@@ -64,8 +80,7 @@ func newDisjunctionSearcher(ctx context.Context, indexReader index.IndexReader,
 		// attempt the "unadorned" disjunction optimization only when we
 		// do not need extra information like freq-norm's or term vectors
 		// and the requested min is simple
-		if len(qsearchers) > 1 && min <= 1 &&
-			optionsDisjunctionOptimizable(options) {
+		if unadornedDisjunctionApplies(ctx, len(qsearchers), min, options) {
 			rv, err := optimizeCompositeSearcher(ctx, "disjunction:unadorned",
 				indexReader, qsearchers, options)
 			if err != nil {

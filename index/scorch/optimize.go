@@ -344,27 +344,38 @@ func (o *OptimizeTFRDisjunctionUnadorned) Finish() (rv index.Optimized, err erro
 			bm = roaring.Or(actualBMs[0], actualBMs[1])
 		} else if len(actualBMs) == 1 {
 			bm = actualBMs[0].Clone()
-		} else {
-			if len(docNums) == 0 {
-				// no hits, reuse the zero-alloc empty sentinel
-				oTFR.iterators[i] = anEmptyPostingsIterator
-				continue
-			} else if len(docNums) == 1 {
-				// 1-hit optimized
-				oTFR.iterators[i] = newUnadornedPostingsIteratorFrom1Hit(uint64(docNums[0]))
-				continue
-			} else {
-				bm = roaring.New()
-			}
+		} else if len(docNums) == 1 {
+			// 1-hit optimized, without allocating a bitmap
+			oTFR.iterators[i] = newUnadornedPostingsIteratorFrom1Hit(uint64(docNums[0]))
+			continue
+		} else if len(docNums) > 1 {
+			bm = roaring.New()
 		}
 
-		bm.AddMany(docNums)
+		if bm != nil {
+			bm.AddMany(docNums)
+		}
 
-		oTFR.iterators[i] = newUnadornedPostingsIteratorFromBitmap(bm)
+		oTFR.iterators[i] = unadornedSegmentIterator(bm)
 	}
 
 	atomic.AddUint64(&o.snapshot.parent.stats.TotTermSearchersStarted, uint64(1))
 	return oTFR, nil
+}
+
+// unadornedSegmentIterator returns the postings iterator for one segment of
+// an unadorned term field reader whose documents in that segment are bm,
+// which the reader owns (nil means none): the zero-alloc empty sentinel, a
+// 1-hit iterator, or a bitmap iterator.
+func unadornedSegmentIterator(bm *roaring.Bitmap) segment.PostingsIterator {
+	switch {
+	case bm == nil || bm.IsEmpty():
+		return anEmptyPostingsIterator
+	case bm.GetCardinality() == 1:
+		return newUnadornedPostingsIteratorFrom1Hit(uint64(bm.Minimum()))
+	default:
+		return newUnadornedPostingsIteratorFromBitmap(bm)
+	}
 }
 
 // ----------------------------------------------------------------
