@@ -20,6 +20,7 @@ import (
 	"fmt"
 
 	"github.com/blevesearch/bleve/v2/mapping"
+	"github.com/blevesearch/bleve/v2/numeric"
 	"github.com/blevesearch/bleve/v2/search"
 	"github.com/blevesearch/bleve/v2/search/searcher"
 	"github.com/blevesearch/bleve/v2/util"
@@ -66,6 +67,15 @@ func (q *DisjunctionQuery) SetMin(m float64) {
 func (q *DisjunctionQuery) Searcher(ctx context.Context, i index.IndexReader, m mapping.IndexMapping,
 	options search.SearcherOptions,
 ) (search.Searcher, error) {
+	nctx := context.WithValue(ctx, search.IncludeScoreBreakdownKey, q.retrieveScoreBreakdown)
+
+	if field, values, ok := q.exactNumericValues(m); ok {
+		s, err := searcher.NewNumericValuesUnionSearcher(nctx, i, values, field, q.Min, options)
+		if err != nil || s != nil {
+			return s, err
+		}
+	}
+
 	ss := make([]search.Searcher, 0, len(q.Disjuncts))
 	for _, disjunct := range q.Disjuncts {
 		sr, err := disjunct.Searcher(ctx, i, m, options)
@@ -90,9 +100,42 @@ func (q *DisjunctionQuery) Searcher(ctx context.Context, i index.IndexReader, m 
 		return searcher.NewMatchNoneSearcher(i)
 	}
 
-	nctx := context.WithValue(ctx, search.IncludeScoreBreakdownKey, q.retrieveScoreBreakdown)
-
 	return searcher.NewDisjunctionSearcher(nctx, i, ss, q.Min, options)
+}
+
+// exactNumericValues reports whether every disjunct is a numeric range
+// matching exactly one value, inclusive at both ends, over the same field:
+// a `terms` filter over numeric IDs. It returns that field and the values,
+// encoded as the range searchers encode them.
+func (q *DisjunctionQuery) exactNumericValues(m mapping.IndexMapping) (
+	field string, values []int64, ok bool) {
+	if len(q.Disjuncts) < 2 {
+		return "", nil, false
+	}
+	values = make([]int64, 0, len(q.Disjuncts))
+	for k, d := range q.Disjuncts {
+		nq, ok := d.(*NumericRangeQuery)
+		if !ok || nq.Min == nil || nq.Max == nil ||
+			nq.InclusiveMin == nil || !*nq.InclusiveMin ||
+			nq.InclusiveMax == nil || !*nq.InclusiveMax {
+			return "", nil, false
+		}
+		v := numeric.Float64ToInt64(*nq.Min)
+		if numeric.Float64ToInt64(*nq.Max) != v {
+			return "", nil, false
+		}
+		f := nq.FieldVal
+		if f == "" {
+			f = m.DefaultSearchField()
+		}
+		if k == 0 {
+			field = f
+		} else if f != field {
+			return "", nil, false
+		}
+		values = append(values, v)
+	}
+	return field, values, true
 }
 
 func (q *DisjunctionQuery) Validate() error {
