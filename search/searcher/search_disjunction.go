@@ -19,6 +19,7 @@ import (
 	"fmt"
 
 	"github.com/blevesearch/bleve/v2/search"
+	"github.com/blevesearch/bleve/v2/search/scorer"
 	index "github.com/blevesearch/bleve_index_api"
 )
 
@@ -139,4 +140,16 @@ func tooManyClauses(count int) bool {
 func tooManyClausesErr(field string, count int) error {
 	return fmt.Errorf("TooManyClauses over field: `%s` [%d > maxClauseCount,"+
 		" which is set to %d]", field, count, DisjunctionMaxClauseCount)
+}
+
+// newDisjunctionQueryScorer drops the tf-idf coord factor under bm25.
+func newDisjunctionQueryScorer(ctx context.Context,
+	options search.SearcherOptions) *scorer.DisjunctionQueryScorer {
+	if ctx != nil {
+		if cb, ok := ctx.Value(search.GetScoringModelCallbackKey).(search.GetScoringModelCallbackFn); ok &&
+			cb() == index.BM25Scoring {
+			return scorer.NewDisjunctionQueryScorerWithoutCoord(options)
+		}
+	}
+	return scorer.NewDisjunctionQueryScorer(options)
 }

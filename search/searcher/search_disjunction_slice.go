@@ -90,7 +90,7 @@ func newDisjunctionSliceSearcher(ctx context.Context, indexReader index.IndexRea
 		originalPos:            originalPos,
 		numSearchers:           len(searchers),
 		currs:                  make([]*search.DocumentMatch, len(searchers)),
-		scorer:                 scorer.NewDisjunctionQueryScorer(options),
+		scorer:                 newDisjunctionQueryScorer(ctx, options),
 		min:                    int(min),
 		retrieveScoreBreakdown: retrieveScoreBreakdown,
 

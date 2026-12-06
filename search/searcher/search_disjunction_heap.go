@@ -79,7 +79,7 @@ func newDisjunctionHeapSearcher(ctx context.Context, indexReader index.IndexRead
 		indexReader:            indexReader,
 		searchers:              searchers,
 		numSearchers:           len(searchers),
-		scorer:                 scorer.NewDisjunctionQueryScorer(options),
+		scorer:                 newDisjunctionQueryScorer(ctx, options),
 		min:                    int(min),
 		matching:               make([]*search.DocumentMatch, len(searchers)),
 		matchingCurrs:          make([]*SearcherCurr, len(searchers)),

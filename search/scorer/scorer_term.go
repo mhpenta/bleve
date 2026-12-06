@@ -115,6 +115,19 @@ func (s *TermQueryScorer) Weight() float64 {
 }
 
 func (s *TermQueryScorer) SetQueryNorm(qnorm float64) {
+	if s.avgDocLength > 0 {
+		// bm25: idf is already part of the field weight and there is no
+		// query normalisation, only the boost applies
+		s.queryNorm = 1.0
+		s.queryWeight = s.queryBoost
+		if s.options.Explain {
+			s.queryWeightExplanation = &search.Explanation{
+				Value:   s.queryWeight,
+				Message: fmt.Sprintf("boost(%s:%s^%f)", s.queryField, s.queryTerm, s.queryBoost),
+			}
+		}
+		return
+	}
 	s.queryNorm = qnorm
 
 	// update the query weight
@@ -202,7 +215,10 @@ func (s *TermQueryScorer) Score(ctx *search.SearchContext, termMatch *index.Term
 	if s.includeScore || s.options.Explain {
 		var scoreExplanation *search.Explanation
 		var tf float64
-		if termMatch.Freq < MaxSqrtCache {
+		if s.avgDocLength > 0 {
+			// bm25 uses the raw term frequency
+			tf = float64(termMatch.Freq)
+		} else if termMatch.Freq < MaxSqrtCache {
 			tf = SqrtCache[int(termMatch.Freq)]
 		} else {
 			tf = math.Sqrt(float64(termMatch.Freq))

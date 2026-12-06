@@ -30,7 +30,8 @@ func init() {
 }
 
 type DisjunctionQueryScorer struct {
-	options search.SearcherOptions
+	options   search.SearcherOptions
+	skipCoord bool
 }
 
 func (s *DisjunctionQueryScorer) Size() int {
@@ -40,6 +41,15 @@ func (s *DisjunctionQueryScorer) Size() int {
 func NewDisjunctionQueryScorer(options search.SearcherOptions) *DisjunctionQueryScorer {
 	return &DisjunctionQueryScorer{
 		options: options,
+	}
+}
+
+// NewDisjunctionQueryScorerWithoutCoord returns a scorer that sums the
+// constituent scores without the coord factor, as BM25 does.
+func NewDisjunctionQueryScorerWithoutCoord(options search.SearcherOptions) *DisjunctionQueryScorer {
+	return &DisjunctionQueryScorer{
+		options:   options,
+		skipCoord: true,
 	}
 }
 
@@ -60,6 +70,15 @@ func (s *DisjunctionQueryScorer) Score(ctx *search.SearchContext, constituents [
 	var rawExpl *search.Explanation
 	if s.options.Explain {
 		rawExpl = &search.Explanation{Value: sum, Message: "sum of:", Children: childrenExplanations}
+	}
+
+	if s.skipCoord {
+		rv := constituents[0]
+		rv.Score = sum
+		rv.Expl = rawExpl
+		rv.FieldTermLocations = search.MergeFieldTermLocations(
+			rv.FieldTermLocations, constituents[1:])
+		return rv
 	}
 
 	coord := float64(countMatch) / float64(countTotal)
