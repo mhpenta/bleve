@@ -1,7 +1,9 @@
 package scorch
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/blevesearch/bleve/v2/document"
@@ -160,6 +162,9 @@ func TestIndexSnapshotFieldLengthStats(t *testing.T) {
 	// a new snapshot of the same segment, as built by the introducer when a
 	// later batch deletes one of its documents, reuses the cached stats
 	ss := is2.segment[0]
+	// optimize_knn caches vector index sizes in cachedMeta.meta under the
+	// bare field name; field length stats live in a separate map
+	ss.cachedMeta.store("name", 42)
 	tokens, docs, err := ss.FieldLengthStats("name")
 	if err != nil {
 		t.Fatal(err)
@@ -184,6 +189,9 @@ func TestIndexSnapshotFieldLengthStats(t *testing.T) {
 	if v, _ := next.cachedMeta.fieldLengths.Load("name"); v != cachedStats {
 		t.Fatal("stats were recomputed")
 	}
+	if v, ok := ss.cachedMeta.load("name"); !ok || v != 42 {
+		t.Fatalf("cachedMeta.meta entry clobbered: %v", v)
+	}
 
 	// like Lucene, a deleted document counts until a merge drops it
 	err = idx.Delete("1")
@@ -202,4 +210,107 @@ func TestIndexSnapshotFieldLengthStats(t *testing.T) {
 	} else {
 		check(is3, "name", 6, 2)
 	}
+}
+
+func TestFieldLengthStatsWarmup(t *testing.T) {
+	cfg := CreateConfig("TestFieldLengthStatsWarmup")
+	err := InitTest(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		err := DestroyTest(cfg)
+		if err != nil {
+			t.Log(err)
+		}
+	}()
+
+	analysisQueue := index.NewAnalysisQueue(1)
+	idx, err := NewScorch(Name, cfg, analysisQueue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = idx.Open()
+	if err != nil {
+		t.Fatalf("error opening index: %v", err)
+	}
+	defer func() {
+		err := idx.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}()
+	s := idx.(*Scorch)
+
+	update := func(id, name, desc string) {
+		doc := document.NewDocument(id)
+		doc.AddField(document.NewTextFieldWithAnalyzer("name", []uint64{}, []byte(name), testAnalyzer))
+		doc.AddField(document.NewTextFieldWithAnalyzer("desc", []uint64{}, []byte(desc), testAnalyzer))
+		err := idx.Update(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// waits until every segment of the root has field's stats, computed
+	// in the background (nothing in this test asks for them directly)
+	waitWarm := func(field string) {
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			s.rootLock.RLock()
+			root := s.root
+			root.AddRef()
+			s.rootLock.RUnlock()
+			ready := true
+			for _, ss := range root.segment {
+				ready = ready && ss.fieldLengthStatsReady(field)
+			}
+			_ = root.DecRef()
+			if ready {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("field %s: segments not warmed", field)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	check := func(field string, expTokens, expDocs uint64) {
+		r, err := idx.Reader()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = r.Close() }()
+		tokens, docs, err := r.(*IndexSnapshot).FieldLengthStats(field)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tokens != expTokens || docs != expDocs {
+			t.Fatalf("field %s: expected %d tokens in %d docs, got %d in %d",
+				field, expTokens, expDocs, tokens, docs)
+		}
+	}
+
+	// declared up front: segments are warmed as they are introduced
+	s.WarmFieldLengthStats([]string{"name"})
+	update("1", "a b c", "x")
+	update("2", "a a", "x y")
+	waitWarm("name")
+	check("name", 5, 2)
+
+	// a field first asked for by a query is warmed from then on
+	check("desc", 3, 2)
+	update("3", "d", "x y z")
+	waitWarm("desc")
+	waitWarm("name")
+	check("desc", 6, 3)
+
+	// merged segments are warmed too
+	err = s.ForceMerge(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitWarm("name")
+	waitWarm("desc")
+	check("name", 6, 3)
+	check("desc", 6, 3)
 }

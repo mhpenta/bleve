@@ -117,6 +117,7 @@ func (s *Scorch) introduceSegment(next *segmentIntroduction) error {
 	defer func() { _ = root.DecRef() }()
 
 	nsegs := len(root.segment)
+	var introduced []*SegmentSnapshot
 
 	// prepare new index snapshot
 	newSnapshot := &IndexSnapshot{
@@ -209,6 +210,7 @@ func (s *Scorch) introduceSegment(next *segmentIntroduction) error {
 		}
 		newSnapshot.segment = append(newSnapshot.segment, newSegmentSnapshot)
 		newSnapshot.offsets = append(newSnapshot.offsets, running)
+		introduced = append(introduced, newSegmentSnapshot)
 
 		// increment numItemsIntroduced which tracks the number of items
 		// queued for persistence.
@@ -244,6 +246,8 @@ func (s *Scorch) introduceSegment(next *segmentIntroduction) error {
 	atomic.StoreUint64(&s.stats.CurRootEpoch, s.root.epoch)
 	// release lock
 	s.rootLock.Unlock()
+
+	s.warmNewSegments(introduced)
 
 	if rootPrev != nil {
 		_ = rootPrev.DecRef()
@@ -361,6 +365,7 @@ func (s *Scorch) introduceMerge(nextMerge *segmentMerge) {
 
 	var running, docsToPersistCount, memSegments, fileSegments uint64
 	var droppedSegmentFiles []string
+	var introduced []*SegmentSnapshot
 	newSegmentsDeleted := make([]*roaring.Bitmap, len(nextMerge.newSegments))
 	for i := range newSegmentsDeleted {
 		// create a bitmaps to track the obsoletes per newly merged segments
@@ -456,7 +461,7 @@ func (s *Scorch) introduceMerge(nextMerge *segmentMerge) {
 			}
 
 			// put the merged segment at the end of newSnapshot
-			newSnapshot.segment = append(newSnapshot.segment, &SegmentSnapshot{
+			mergedSegmentSnapshot := &SegmentSnapshot{
 				id:         nextMerge.newSegmentIDs[i],
 				segment:    newMergedSegment, // take ownership for newMergedSegment's ref-count
 				deleted:    newSegmentsDeleted[i],
@@ -465,7 +470,9 @@ func (s *Scorch) introduceMerge(nextMerge *segmentMerge) {
 				cachedMeta: newCachedMeta(),
 				creator:    "introduceMerge",
 				mmaped:     nextMerge.mmaped,
-			})
+			}
+			newSnapshot.segment = append(newSnapshot.segment, mergedSegmentSnapshot)
+			introduced = append(introduced, mergedSegmentSnapshot)
 			newSnapshot.offsets = append(newSnapshot.offsets, running)
 			running += newMergedSegment.Count()
 
@@ -504,6 +511,8 @@ func (s *Scorch) introduceMerge(nextMerge *segmentMerge) {
 	atomic.StoreUint64(&s.stats.CurRootEpoch, s.root.epoch)
 	// release lock
 	s.rootLock.Unlock()
+
+	s.warmNewSegments(introduced)
 
 	if rootPrev != nil {
 		_ = rootPrev.DecRef()

@@ -100,6 +100,12 @@ type Scorch struct {
 	segPlugin SegmentPlugin
 
 	spatialPlugin index.SpatialAnalyzerPlugin
+
+	// fields whose BM25 field length statistics are warmed in the
+	// background when segments are introduced (see field_length_warm.go)
+	bm25Fields   sync.Map
+	bm25WarmOnce sync.Once
+	bm25WarmSem  chan struct{}
 }
 
 // trainer interface is used for training an index that has the concept

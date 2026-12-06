@@ -65,6 +65,11 @@ type Stats struct {
 	TotIntroduceMergeBeg   uint64
 	TotIntroduceMergeEnd   uint64
 
+	// background computation of BM25 field length statistics, per segment
+	TotFieldLengthStatsWarmBeg uint64
+	TotFieldLengthStatsWarmEnd uint64
+	TotFieldLengthStatsWarmNs  uint64
+
 	TotIntroducedItems         uint64
 	TotIntroducedSegmentsBatch uint64
 	TotIntroducedSegmentsMerge uint64
