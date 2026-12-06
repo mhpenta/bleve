@@ -75,7 +75,19 @@ func NewNumericRangeSearcher(ctx context.Context, indexReader index.IndexReader,
 
 	// FIXME hard-coded precision, should match field declaration
 	termRanges := splitInt64Range(minInt64, maxInt64, 4)
-	terms := termRanges.Enumerate(isIndexed)
+	var terms [][]byte
+	if lister, ok := fieldDict.(termsInRangesLister); ok &&
+		termRanges.candidatesExceed(numericRangeListMinCandidates) {
+		terms, err = termRanges.listIndexed(lister, isIndexed)
+		if err != nil {
+			if fd, ok := fieldDict.(index.FieldDict); ok {
+				_ = fd.Close()
+			}
+			return nil, err
+		}
+	} else {
+		terms = termRanges.Enumerate(isIndexed)
+	}
 	if fieldDict != nil {
 		if fd, ok := fieldDict.(index.FieldDict); ok {
 			if err = fd.Close(); err != nil {
@@ -198,6 +210,102 @@ func (tr termRanges) Enumerate(filter filterFunc) [][]byte {
 		rv = append(rv, trie...)
 	}
 	return rv
+}
+
+// numCandidates returns the number of strings Enumerate visits, or
+// math.MaxUint64 if that doesn't fit in a uint64.
+func (t *termRange) numCandidates() uint64 {
+	s, e := t.startTerm, t.endTerm
+	if len(s) != len(e) {
+		return math.MaxUint64
+	}
+	i := 0
+	for i < len(s) && s[i] == e[i] {
+		i++
+	}
+	if i == len(s) {
+		return 1
+	}
+	if len(s)-i > 8 || s[i] > e[i] {
+		return math.MaxUint64
+	}
+	var sv, ev uint64
+	for j := i; j < len(s); j++ {
+		sv = sv<<8 | uint64(s[j])
+		ev = ev<<8 | uint64(e[j])
+	}
+	if ev-sv == math.MaxUint64 {
+		return math.MaxUint64
+	}
+	return ev - sv + 1
+}
+
+// candidatesExceed reports whether tr.Enumerate would visit more than limit
+// candidates.
+func (tr termRanges) candidatesExceed(limit uint64) bool {
+	var n uint64
+	for _, r := range tr {
+		c := r.numCandidates()
+		if c > limit-n {
+			return true
+		}
+		n += c
+	}
+	return false
+}
+
+// numericRangeListMinCandidates: a numeric range whose sub-ranges hold more
+// candidate values than this is resolved by listing the terms each segment
+// actually holds (termsInRangesLister); a smaller one by probing each
+// candidate with Contains, which is cheaper when there are only a few. An
+// open-ended bound such as "> 0" has about 260 candidates and a date cutoff
+// about 130; equality and short ranges have 1-30.
+const numericRangeListMinCandidates = 100
+
+// termsInRangesLister is implemented by field dictionaries that can list the
+// terms they hold within byte ranges without a lookup per candidate value
+// (scorch's IndexSnapshotFieldDict, as returned by FieldDictContains).
+type termsInRangesLister interface {
+	// TermsInRanges returns, in ascending byte order and without duplicates,
+	// the terms t with starts[k] <= t <= ends[k] for some k. The ranges must
+	// be sorted and must not overlap.
+	TermsInRanges(starts, ends [][]byte) ([][]byte, error)
+}
+
+// listIndexed returns the same terms, in the same order, as
+// tr.Enumerate(filter) when filter tests membership in the dictionary behind
+// lister: the indexed terms that have the same length as a sub-range's
+// endpoints and lie between them.
+func (tr termRanges) listIndexed(lister termsInRangesLister,
+	filter filterFunc) ([][]byte, error) {
+	starts := make([][]byte, 0, len(tr))
+	ends := make([][]byte, 0, len(tr))
+	for _, r := range tr {
+		// splitInt64Range emits sub-ranges in ascending byte order (by
+		// shift, then lower before upper); the lister needs that.
+		if len(ends) > 0 && bytes.Compare(ends[len(ends)-1], r.startTerm) >= 0 {
+			return tr.Enumerate(filter), nil
+		}
+		starts = append(starts, r.startTerm)
+		ends = append(ends, r.endTerm)
+	}
+	found, err := lister.TermsInRanges(starts, ends)
+	if err != nil {
+		return nil, err
+	}
+	var rv [][]byte
+	for _, r := range tr {
+		j := sort.Search(len(found), func(j int) bool {
+			return bytes.Compare(found[j], r.startTerm) >= 0
+		})
+		for ; j < len(found) && bytes.Compare(found[j], r.endTerm) <= 0; j++ {
+			// Enumerate only produces strings of the endpoints' length.
+			if len(found[j]) == len(r.startTerm) {
+				rv = append(rv, found[j])
+			}
+		}
+	}
+	return rv, nil
 }
 
 func splitInt64Range(minBound, maxBound int64, precisionStep uint) termRanges {
