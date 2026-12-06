@@ -140,6 +140,8 @@ func newIndexUsing(path string, mapping mapping.IndexMapping, indexType string, 
 		return nil, err
 	}
 
+	warmBM25FieldStats(rv.i, rv.m)
+
 	// mark the index as open
 	rv.mutex.Lock()
 	defer rv.mutex.Unlock()
@@ -290,6 +292,7 @@ func openIndexUsing(path string, runtimeConfig map[string]interface{}) (rv *inde
 	rv.open = true
 
 	rv.m = im
+	warmBM25FieldStats(rv.i, im)
 	indexStats.Register(rv)
 	return rv, err
 }

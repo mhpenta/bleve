@@ -260,6 +260,11 @@ func (is *IndexSnapshot) FieldLengthStats(field string) (tokens, docs uint64, er
 		return rv[0], rv[1], nil
 	}
 
+	if is.parent != nil {
+		// keep this field warm for segments introduced from now on
+		is.parent.registerBM25Field(field)
+	}
+
 	type result struct {
 		tokens, docs uint64
 		err          error

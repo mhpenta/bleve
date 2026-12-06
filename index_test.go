@@ -740,6 +740,70 @@ func TestBM25GlobalScoringUnequalShards(t *testing.T) {
 	}
 }
 
+func TestBM25TextFields(t *testing.T) {
+	im := NewIndexMapping()
+	im.ScoringModel = index.BM25Scoring
+	hotel := NewDocumentMapping()
+	hotel.AddFieldMappingsAt("name", NewTextFieldMapping())
+	hotel.AddFieldMappingsAt("rating", NewNumericFieldMapping())
+	notIndexed := NewTextFieldMapping()
+	notIndexed.Index = false
+	hotel.AddFieldMappingsAt("secret", notIndexed)
+	reviews := NewDocumentMapping()
+	renamed := NewTextFieldMapping()
+	renamed.Name = "body"
+	reviews.AddFieldMappingsAt("content", NewTextFieldMapping(), renamed)
+	hotel.AddSubDocumentMapping("reviews", reviews)
+	im.AddDocumentMapping("hotel", hotel)
+
+	got := bm25TextFields(im)
+	expected := []string{"_all", "name", "reviews.body", "reviews.content"}
+	if !reflect.DeepEqual(got, expected) {
+		t.Fatalf("expected %v, got %v", expected, got)
+	}
+}
+
+func TestBM25FieldStatsWarmedWithoutQuery(t *testing.T) {
+	tmpIndexPath := createTmpIndexPath(t)
+	defer cleanupTmpIndexPath(t, tmpIndexPath)
+
+	indexMapping := NewIndexMapping()
+	indexMapping.ScoringModel = index.BM25Scoring
+	dm := NewDocumentStaticMapping()
+	dm.AddFieldMappingsAt("body", NewTextFieldMapping())
+	indexMapping.DefaultMapping = dm
+	idx, err := New(tmpIndexPath, indexMapping)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		err := idx.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}()
+	batch := idx.NewBatch()
+	for i := 0; i < 10; i++ {
+		err = batch.Index(strconv.Itoa(i), map[string]interface{}{"body": "foo bar"})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	err = idx.Batch(batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	adv, err := idx.Advanced()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats := adv.(*scorch.Scorch).StatsMap()
+	if stats["TotFieldLengthStatsWarmBeg"].(uint64) == 0 {
+		t.Fatal("expected the new segment to be warmed in the background")
+	}
+}
+
 func TestBytesRead(t *testing.T) {
 	tmpIndexPath := createTmpIndexPath(t)
 	defer cleanupTmpIndexPath(t, tmpIndexPath)

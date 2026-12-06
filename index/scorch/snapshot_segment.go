@@ -408,6 +408,7 @@ func (c *cachedMeta) contains(field string) bool {
 // of analyzed tokens and the number of documents with at least one token.
 type fieldLengthStats struct {
 	once   sync.Once
+	ready  atomic.Bool // set once tokens, docs and err are final
 	tokens uint64
 	docs   uint64
 	err    error
@@ -426,6 +427,7 @@ func (s *SegmentSnapshot) FieldLengthStats(field string) (tokens, docs uint64, e
 	fls := v.(*fieldLengthStats)
 	fls.once.Do(func() {
 		fls.tokens, fls.docs, fls.err = computeFieldLengthStats(s.segment, field)
+		fls.ready.Store(true)
 	})
 	if fls.err != nil {
 		// don't cache errors, let a later call retry
@@ -482,4 +484,14 @@ func (s *SegmentSnapshot) Ancestors(docNum uint64, prealloc []index.AncestorID) 
 		return append(prealloc, index.NewAncestorID(docNum))
 	}
 	return nsb.Ancestors(docNum, prealloc)
+}
+
+// fieldLengthStatsReady reports whether the field length statistics of field
+// have been computed for this segment, without computing them.
+func (s *SegmentSnapshot) fieldLengthStatsReady(field string) bool {
+	if s.cachedMeta == nil {
+		return false
+	}
+	v, ok := s.cachedMeta.fieldLengths.Load(field)
+	return ok && v.(*fieldLengthStats).ready.Load()
 }
