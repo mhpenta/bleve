@@ -339,7 +339,11 @@ func (o *OptimizeTFRDisjunctionUnadorned) Finish() (rv index.Optimized, err erro
 
 		var bm *roaring.Bitmap
 		if len(actualBMs) > 2 {
-			bm = roaring.HeapOr(actualBMs...)
+			// FastOr ORs every bitmap into one result, deferring the
+			// container cardinality and type fix-ups to the end. HeapOr
+			// allocates a new bitmap for each pairwise OR and sizes the
+			// heap's bitmaps on every comparison.
+			bm = roaring.FastOr(actualBMs...)
 		} else if len(actualBMs) == 2 {
 			bm = roaring.Or(actualBMs[0], actualBMs[1])
 		} else if len(actualBMs) == 1 {
