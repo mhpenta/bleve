@@ -560,6 +560,186 @@ func TestBM25GlobalScoring(t *testing.T) {
 	}
 }
 
+// collectBM25AvgFieldLengths returns the distinct avgFieldLength values
+// printed in the BM25 explanations of the hits.
+func collectBM25AvgFieldLengths(hits search.DocumentMatchCollection) map[string]struct{} {
+	rv := make(map[string]struct{})
+	var walk func(e *search.Explanation)
+	walk = func(e *search.Explanation) {
+		if e == nil {
+			return
+		}
+		if i := strings.Index(e.Message, "avgFieldLength="); i >= 0 {
+			v := e.Message[i+len("avgFieldLength="):]
+			rv[strings.TrimSuffix(v, ")")] = struct{}{}
+		}
+		for _, c := range e.Children {
+			walk(c)
+		}
+	}
+	for _, hit := range hits {
+		walk(hit.Expl)
+	}
+	return rv
+}
+
+func TestBM25AvgFieldLength(t *testing.T) {
+	tmpIndexPath := createTmpIndexPath(t)
+	defer cleanupTmpIndexPath(t, tmpIndexPath)
+
+	indexMapping := NewIndexMapping()
+	indexMapping.ScoringModel = index.BM25Scoring
+	indexMapping.DefaultAnalyzer = "standard"
+	idx, err := New(tmpIndexPath, indexMapping)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		err := idx.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}()
+
+	// two batches, so at least two segments; doc "f" has no body
+	batches := []map[string]map[string]interface{}{
+		{
+			"a": {"body": "foo bar"},
+			"b": {"body": "foo foo bar baz"},
+		},
+		{
+			"c": {"body": "foo qux"},
+			"d": {"body": "foo bar baz qux quux"},
+			"e": {"body": "foo foo foo"},
+			"f": {"title": "foo"},
+		},
+	}
+	for _, docs := range batches {
+		batch := idx.NewBatch()
+		for id, doc := range docs {
+			err = batch.Index(id, doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		err = idx.Batch(batch)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	query := NewMatchQuery("foo")
+	query.SetField("body")
+	res, err := idx.Search(NewSearchRequestOptions(query, 10, 0, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Hits) != 5 {
+		t.Fatalf("expected 5 hits, got %d", len(res.Hits))
+	}
+
+	// 16 tokens in the 5 documents that have a body
+	expected := map[string]struct{}{"3.200000": {}}
+	got := collectBM25AvgFieldLengths(res.Hits)
+	if !reflect.DeepEqual(got, expected) {
+		t.Fatalf("expected avgFieldLength %v, got %v", expected, got)
+	}
+}
+
+func TestBM25GlobalScoringUnequalShards(t *testing.T) {
+	indexMapping := NewIndexMapping()
+	indexMapping.ScoringModel = index.BM25Scoring
+	indexMapping.DefaultAnalyzer = "standard"
+
+	words := []string{"alpha", "beta", "gamma", "delta", "epsilon", "zeta", "theta"}
+	docs := make(map[string]map[string]interface{})
+	var ids []string
+	totalTokens := 0
+	for i := 0; i < 50; i++ {
+		body := []string{"foo"}
+		for j := 0; j < i%7; j++ {
+			body = append(body, words[(i+j)%len(words)])
+		}
+		if i < 5 && i%2 == 0 {
+			body = append(body, "needle")
+		}
+		id := fmt.Sprintf("%02d", i)
+		docs[id] = map[string]interface{}{"body": strings.Join(body, " ")}
+		ids = append(ids, id)
+		totalTokens += len(body)
+	}
+
+	newIndex := func(ids []string) Index {
+		tmpIndexPath := createTmpIndexPath(t)
+		t.Cleanup(func() { cleanupTmpIndexPath(t, tmpIndexPath) })
+		idx, err := New(tmpIndexPath, indexMapping)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			err := idx.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+		batch := idx.NewBatch()
+		for _, id := range ids {
+			err = batch.Index(id, docs[id])
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		err = idx.Batch(batch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return idx
+	}
+
+	// Global scoring aggregates the doc count and field lengths but not
+	// per-term document frequencies, so query a term that only occurs in
+	// the small shard: its local docFreq is then also the global one.
+	query := NewMatchQuery("needle")
+	query.SetField("body")
+	searchRequest := NewSearchRequestOptions(query, 100, 0, true)
+
+	single := newIndex(ids)
+	res, err := single.Search(searchRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedScores := make(map[string]float64)
+	for _, hit := range res.Hits {
+		expectedScores[hit.ID] = hit.Score
+	}
+
+	alias := NewIndexAlias(newIndex(ids[:5]), newIndex(ids[5:]))
+	err = alias.SetIndexMapping(indexMapping)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.WithValue(context.Background(), search.SearchTypeKey, search.GlobalScoring)
+	res, err = alias.SearchInContext(ctx, searchRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	expectedAvg := fmt.Sprintf("%f", float64(totalTokens)/float64(len(ids)))
+	got := collectBM25AvgFieldLengths(res.Hits)
+	if !reflect.DeepEqual(got, map[string]struct{}{expectedAvg: {}}) {
+		t.Fatalf("expected avgFieldLength %s, got %v", expectedAvg, got)
+	}
+	if len(res.Hits) != 3 || len(res.Hits) != len(expectedScores) {
+		t.Fatalf("expected %d hits, got %d", len(expectedScores), len(res.Hits))
+	}
+	for _, hit := range res.Hits {
+		if hit.Score != expectedScores[hit.ID] {
+			t.Fatalf("expected score %v for %s, got %v",
+				expectedScores[hit.ID], hit.ID, hit.Score)
+		}
+	}
+}
+
 func TestBytesRead(t *testing.T) {
 	tmpIndexPath := createTmpIndexPath(t)
 	defer cleanupTmpIndexPath(t, tmpIndexPath)

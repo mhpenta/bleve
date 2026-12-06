@@ -624,6 +624,7 @@ func (i *indexImpl) preSearch(ctx context.Context, req *SearchRequest, reader in
 	var fts search.FieldTermSynonymMap
 	var count uint64
 	var fieldCardinality map[string]int
+	var fieldTokens, fieldDocs map[string]uint64
 	if !isMatchNoneQuery(req.Query) {
 		if synMap, ok := i.m.(mapping.SynonymMapping); ok {
 			if synReader, ok := reader.(index.ThesaurusReader); ok {
@@ -635,6 +636,11 @@ func (i *indexImpl) preSearch(ctx context.Context, req *SearchRequest, reader in
 		}
 		if ok := isBM25Enabled(i.m); ok {
 			fieldCardinality = make(map[string]int)
+			lengthReader, haveFieldLengths := reader.(search.BM25FieldLengthReader)
+			if haveFieldLengths {
+				fieldTokens = make(map[string]uint64)
+				fieldDocs = make(map[string]uint64)
+			}
 			count, err = reader.DocCount()
 			if err != nil {
 				return nil, err
@@ -647,6 +653,12 @@ func (i *indexImpl) preSearch(ctx context.Context, req *SearchRequest, reader in
 			for field := range fs {
 				if bm25Reader, ok := reader.(index.BM25Reader); ok {
 					fieldCardinality[field], err = bm25Reader.FieldCardinality(field)
+					if err != nil {
+						return nil, err
+					}
+				}
+				if haveFieldLengths {
+					fieldTokens[field], fieldDocs[field], err = lengthReader.FieldLengthStats(field)
 					if err != nil {
 						return nil, err
 					}
@@ -665,6 +677,8 @@ func (i *indexImpl) preSearch(ctx context.Context, req *SearchRequest, reader in
 		BM25Stats: &search.BM25Stats{
 			DocCount:         float64(count),
 			FieldCardinality: fieldCardinality,
+			FieldTokens:      fieldTokens,
+			FieldDocs:        fieldDocs,
 		},
 	}, nil
 }

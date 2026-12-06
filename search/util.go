@@ -287,8 +287,24 @@ var (
 )
 
 type BM25Stats struct {
-	DocCount         float64        `json:"doc_count"`
+	DocCount float64 `json:"doc_count"`
+	// FieldCardinality is the number of terms in each field's dictionary.
+	// It is no longer used for scoring when FieldTokens and FieldDocs are
+	// present, and is kept for compatibility with older nodes.
 	FieldCardinality map[string]int `json:"field_cardinality"`
+	// FieldTokens and FieldDocs hold, per field, the total number of
+	// analyzed tokens and the number of documents with at least one token.
+	// Their ratio is the average field length used by BM25.
+	FieldTokens map[string]uint64 `json:"field_tokens,omitempty"`
+	FieldDocs   map[string]uint64 `json:"field_docs,omitempty"`
+}
+
+// BM25FieldLengthReader is an optional interface implemented by index
+// readers that can report the field length statistics BM25 needs.
+type BM25FieldLengthReader interface {
+	// FieldLengthStats returns the total number of analyzed tokens in
+	// field and the number of documents with at least one token in it.
+	FieldLengthStats(field string) (tokens, docs uint64, err error)
 }
 
 // FieldSet represents a set of queried fields.

@@ -89,6 +89,8 @@ func bm25ScoreMetrics(ctx context.Context, field string,
 	indexReader index.IndexReader) (uint64, float64, error) {
 	var count uint64
 	var fieldCardinality int
+	var tokens, docs uint64
+	var haveFieldLengths bool
 	var err error
 
 	bm25Stats, ok := ctx.Value(search.BM25StatsKey).(*search.BM25Stats)
@@ -97,7 +99,13 @@ func bm25ScoreMetrics(ctx context.Context, field string,
 		if err != nil {
 			return 0, 0, err
 		}
-		if bm25Reader, ok := indexReader.(index.BM25Reader); ok {
+		if lengthReader, ok := indexReader.(search.BM25FieldLengthReader); ok {
+			tokens, docs, err = lengthReader.FieldLengthStats(field)
+			if err != nil {
+				return 0, 0, err
+			}
+			haveFieldLengths = true
+		} else if bm25Reader, ok := indexReader.(index.BM25Reader); ok {
 			fieldCardinality, err = bm25Reader.FieldCardinality(field)
 			if err != nil {
 				return 0, 0, err
@@ -105,12 +113,27 @@ func bm25ScoreMetrics(ctx context.Context, field string,
 		}
 	} else {
 		count = uint64(bm25Stats.DocCount)
-		fieldCardinality, ok = bm25Stats.FieldCardinality[field]
-		if !ok {
-			return 0, 0, fmt.Errorf("field stat for bm25 not present %s", field)
+		if docs, haveFieldLengths = bm25Stats.FieldDocs[field]; haveFieldLengths {
+			tokens = bm25Stats.FieldTokens[field]
+		} else {
+			fieldCardinality, ok = bm25Stats.FieldCardinality[field]
+			if !ok {
+				return 0, 0, fmt.Errorf("field stat for bm25 not present %s", field)
+			}
 		}
 	}
 
+	if haveFieldLengths {
+		// avgDocLength is the average number of analyzed tokens in the
+		// field over the documents that have it. It stays 0 only when no
+		// document has the field, in which case no posting can be scored.
+		if docs == 0 {
+			return count, 0, nil
+		}
+		return count, float64(tokens) / float64(docs), nil
+	}
+
+	// legacy approximation for readers that cannot report field lengths
 	if count == 0 && fieldCardinality == 0 {
 		return 0, 0, nil
 	}

@@ -85,11 +85,15 @@ func (s *synonymPreSearchResultProcessor) finalize(sr *SearchResult) {
 type bm25PreSearchResultProcessor struct {
 	docCount         float64 // bm25 specific stats
 	fieldCardinality map[string]int
+	fieldTokens      map[string]uint64
+	fieldDocs        map[string]uint64
 }
 
 func newBM25PreSearchResultProcessor() *bm25PreSearchResultProcessor {
 	return &bm25PreSearchResultProcessor{
 		fieldCardinality: make(map[string]int),
+		fieldTokens:      make(map[string]uint64),
+		fieldDocs:        make(map[string]uint64),
 	}
 }
 
@@ -100,6 +104,12 @@ func (b *bm25PreSearchResultProcessor) add(sr *SearchResult, indexName string) {
 		for field, cardinality := range sr.BM25Stats.FieldCardinality {
 			b.fieldCardinality[field] += cardinality
 		}
+		for field, tokens := range sr.BM25Stats.FieldTokens {
+			b.fieldTokens[field] += tokens
+		}
+		for field, docs := range sr.BM25Stats.FieldDocs {
+			b.fieldDocs[field] += docs
+		}
 	}
 }
 
@@ -107,6 +117,8 @@ func (b *bm25PreSearchResultProcessor) finalize(sr *SearchResult) {
 	sr.BM25Stats = &search.BM25Stats{
 		DocCount:         b.docCount,
 		FieldCardinality: b.fieldCardinality,
+		FieldTokens:      b.fieldTokens,
+		FieldDocs:        b.fieldDocs,
 	}
 }
 
