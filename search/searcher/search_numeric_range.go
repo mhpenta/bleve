@@ -93,9 +93,11 @@ func NewNumericRangeSearcher(ctx context.Context, indexReader index.IndexReader,
 	// disjunction (see newDisjunctionSearcher). When the dictionary can, let
 	// it build that union per segment directly, instead of a term searcher
 	// per term that is then optimized away. (Too many terms is an error
-	// below, as before.)
+	// below, as before. With a per-search term searcher limit set, the term
+	// searchers are built and counted as before, so the limit is reached
+	// exactly where it was.)
 	var unadorned index.TermFieldReader
-	if !tooManyClauses(len(terms)) &&
+	if !tooManyClauses(len(terms)) && !termSearchersLimited(ctx) &&
 		unadornedDisjunctionApplies(ctx, len(terms), 0, options) {
 		if u, ok := fieldDict.(unadornedTermsReader); ok {
 			unadorned, err = u.UnadornedTermsReader(ctx, terms)
