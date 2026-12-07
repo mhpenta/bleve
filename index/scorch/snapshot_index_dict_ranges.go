@@ -48,6 +48,16 @@ func (i *IndexSnapshotFieldDict) TermsInRanges(starts, ends [][]byte) ([][]byte,
 	if len(starts) == 0 || len(i.cursors) == 0 {
 		return nil, nil
 	}
+	// The snapshot doesn't change, so neither does the answer: searches that
+	// repeat a range (a date cutoff, say) list its terms once.
+	var key []byte
+	if i.snapshot != nil && len(i.cursors) == len(i.snapshot.segment) {
+		key = lookupCacheKey(nil, 'r', i.field, starts, ends)
+		if v, ok := i.snapshot.lookups.get(key); ok {
+			cached := v.([][]byte)
+			return append(make([][]byte, 0, len(cached)), cached...), nil
+		}
+	}
 	var all []string
 	collect := func(itr segment.DictionaryIterator) error {
 		for {
@@ -80,6 +90,13 @@ func (i *IndexSnapshotFieldDict) TermsInRanges(starts, ends [][]byte) ([][]byte,
 			continue
 		}
 		rv = append(rv, []byte(t))
+	}
+	if key != nil {
+		size := 24 * len(rv)
+		for _, t := range rv {
+			size += len(t)
+		}
+		i.snapshot.lookups.put(key, append(make([][]byte, 0, len(rv)), rv...), size)
 	}
 	return rv, nil
 }

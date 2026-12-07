@@ -100,6 +100,8 @@ type IndexSnapshot struct {
 	updatedFields map[string]*index.UpdateFieldInfo
 
 	fileWriterID string // the file callback writer id associated with this snapshot
+
+	lookups snapshotLookupCache // remembered dictionary lookups
 }
 
 func (i *IndexSnapshot) Segments() []*SegmentSnapshot {
