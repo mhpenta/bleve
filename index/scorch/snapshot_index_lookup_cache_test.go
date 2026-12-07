@@ -15,12 +15,16 @@
 package scorch
 
 import (
+	"context"
 	"fmt"
 	"math/rand"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/blevesearch/bleve/v2/document"
+	"github.com/blevesearch/bleve/v2/search"
 	index "github.com/blevesearch/bleve_index_api"
 )
 
@@ -142,5 +146,157 @@ func TestTermsInRangesLookupCache(t *testing.T) {
 				t.Fatal("nothing was remembered")
 			}
 		}
+	}
+}
+
+// unadornedTermsDocs returns the documents, IO bytes reported and search
+// cost recorded for an UnadornedTermsReader over terms in field "f".
+func unadornedTermsDocs(t *testing.T, r index.IndexReader, terms [][]byte) ([]string, uint64, uint64) {
+	t.Helper()
+	var ioBytes, cost uint64
+	ctx := context.WithValue(context.Background(), search.SearchIOStatsCallbackKey,
+		search.SearchIOStatsCallbackFunc(func(n uint64) { ioBytes += n }))
+	ctx = context.WithValue(ctx, search.SearchIncrementalCostKey,
+		search.SearchIncrementalCostCallbackFn(func(_ search.SearchIncrementalCostCallbackMsg,
+			_ search.SearchQueryType, n uint64) {
+			cost += n
+		}))
+	fdc, err := r.(index.IndexReaderContains).FieldDictContains("f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fdc.(index.FieldDict).Close()
+	tfr, err := fdc.(*IndexSnapshotFieldDict).UnadornedTermsReader(ctx, terms)
+	if err != nil || tfr == nil {
+		t.Fatalf("UnadornedTermsReader: %v, %v", tfr, err)
+	}
+	defer tfr.Close()
+	var docs []string
+	for {
+		d, err := tfr.Next(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d == nil {
+			break
+		}
+		docs = append(docs, string(d.ID))
+	}
+	return docs, ioBytes, cost
+}
+
+// TestUnadornedTermsReaderLookupCache checks that remembered unions return
+// exactly the documents, IO bytes and search cost of unions built without
+// the cache, across snapshots with updates and deletions, when reused, and
+// when the cache is emptied for space; and that it starts one term searcher
+// either way.
+func TestUnadornedTermsReaderLookupCache(t *testing.T) {
+	defer func(v int) { SnapshotLookupCacheBytes = v }(SnapshotLookupCacheBytes)
+	rng := rand.New(rand.NewSource(9))
+	idx, addBatch := lookupCacheTestIndex(t, rng)
+	for _, n := range []int{400, 150, 60} {
+		addBatch(n)
+	}
+	var lists [][][]byte
+	for k := 0; k < 120; k++ {
+		var terms [][]byte
+		for j := 0; j < 1+rng.Intn(8); j++ {
+			terms = append(terms, randomRangesKey(rng, 3))
+		}
+		lists = append(lists, terms)
+	}
+	started := func() uint64 { return atomic.LoadUint64(&idx.stats.TotTermSearchersStarted) }
+	for _, limit := range []int{16 << 20, 4096} {
+		nonEmpty := 0
+		var readers []index.IndexReader
+		for snap := 0; snap < 3; snap++ {
+			if snap > 0 {
+				addBatch(40)
+			}
+			r, err := idx.Reader()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			readers = append(readers, r)
+		}
+		for pass := 0; pass < 3; pass++ {
+			for ri, r := range readers {
+				for li, terms := range lists {
+					SnapshotLookupCacheBytes = 0
+					s0 := started()
+					want, wantIO, wantCost := unadornedTermsDocs(t, r, terms)
+					s1 := started()
+					SnapshotLookupCacheBytes = limit
+					got, gotIO, gotCost := unadornedTermsDocs(t, r, terms)
+					s2 := started()
+					if !reflect.DeepEqual(got, want) || gotIO != wantIO || gotCost != wantCost {
+						t.Fatalf("limit %d pass %d snapshot %d list %d: %d docs io %d cost %d, want %d docs io %d cost %d",
+							limit, pass, ri, li, len(got), gotIO, gotCost, len(want), wantIO, wantCost)
+					}
+					if s1-s0 != 1 || s2-s1 != 1 {
+						t.Fatalf("term searchers started: %d without cache, %d with", s1-s0, s2-s1)
+					}
+					if len(want) > 0 {
+						nonEmpty++
+					}
+				}
+			}
+		}
+		s := readers[0].(*IndexSnapshot)
+		s.lookups.m.Lock()
+		n := len(s.lookups.entries)
+		s.lookups.m.Unlock()
+		t.Logf("limit %d: %d of %d unions non-empty; %d remembered on the first snapshot",
+			limit, nonEmpty, 3*len(readers)*len(lists), n)
+		if nonEmpty == 0 || n == 0 {
+			t.Fatal("test did not exercise remembered, non-empty unions")
+		}
+	}
+}
+
+// TestUnadornedTermsReaderLookupCacheConcurrent reads remembered unions from
+// many goroutines at once (run with -race).
+func TestUnadornedTermsReaderLookupCacheConcurrent(t *testing.T) {
+	rng := rand.New(rand.NewSource(10))
+	idx, addBatch := lookupCacheTestIndex(t, rng)
+	addBatch(800)
+	addBatch(100)
+	r, err := idx.Reader()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	var lists [][][]byte
+	for k := 0; k < 6; k++ {
+		var terms [][]byte
+		for j := 0; j < 2+rng.Intn(6); j++ {
+			terms = append(terms, randomRangesKey(rng, 2))
+		}
+		lists = append(lists, terms)
+	}
+	want := make([][]string, len(lists))
+	for k, terms := range lists {
+		want[k], _, _ = unadornedTermsDocs(t, r, terms)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan string, 64)
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for n := 0; n < 40; n++ {
+				k := (g + n) % len(lists)
+				if got, _, _ := unadornedTermsDocs(t, r, lists[k]); !reflect.DeepEqual(got, want[k]) {
+					errs <- fmt.Sprintf("goroutine %d list %d: %d docs, want %d", g, k, len(got), len(want[k]))
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Error(e)
 	}
 }

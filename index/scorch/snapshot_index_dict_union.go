@@ -64,6 +64,22 @@ func (i *IndexSnapshotFieldDict) UnadornedTermsReader(ctx context.Context,
 
 	oTFR := i.snapshot.unadornedTermFieldReader(
 		OptimizeTFRDisjunctionUnadornedTerm, OptimizeTFRDisjunctionUnadornedField)
+
+	// The snapshot doesn't change, so neither do the segments' unions for
+	// these terms: searches that repeat a filter build them once. A
+	// remembered union reports the bytes its first build read, so IO stats
+	// and search cost don't depend on whether it was remembered.
+	key := lookupCacheKey(nil, 'u', i.field, terms)
+	if v, ok := i.snapshot.lookups.get(key); ok {
+		u := v.(*unadornedUnion)
+		for segIdx, bm := range u.bitmaps {
+			oTFR.iterators[segIdx] = unadornedSegmentIterator(bm)
+		}
+		i.reportUnadornedTermsRead(ctx, u.bytesRead)
+		return oTFR, nil
+	}
+
+	bitmaps := make([]*roaring.Bitmap, len(bySegment))
 	var bytesRead uint64
 	for segIdx, dict := range bySegment {
 		var pl segment.PostingsList
@@ -89,9 +105,33 @@ func (i *IndexSnapshotFieldDict) UnadornedTermsReader(ctx context.Context,
 				bm.AndNot(deleted)
 			}
 		}
+		bitmaps[segIdx] = bm
 		oTFR.iterators[segIdx] = unadornedSegmentIterator(bm)
 	}
 
+	size := 8 * len(bitmaps)
+	for _, bm := range bitmaps {
+		if bm != nil {
+			size += int(bm.GetSizeInBytes())
+		}
+	}
+	i.snapshot.lookups.put(key, &unadornedUnion{bitmaps: bitmaps, bytesRead: bytesRead}, size)
+
+	i.reportUnadornedTermsRead(ctx, bytesRead)
+	return oTFR, nil
+}
+
+// unadornedUnion is a remembered UnadornedTermsReader result: each segment's
+// documents (nil for none), deletions removed, and the bytes read to build
+// them. The bitmaps are shared by every reader built from it and are only
+// read.
+type unadornedUnion struct {
+	bitmaps   []*roaring.Bitmap
+	bytesRead uint64
+}
+
+func (i *IndexSnapshotFieldDict) reportUnadornedTermsRead(ctx context.Context,
+	bytesRead uint64) {
 	// The per-term readers this replaces would have reported the bytes they
 	// read when closed.
 	if ctx != nil {
@@ -101,5 +141,4 @@ func (i *IndexSnapshotFieldDict) UnadornedTermsReader(ctx context.Context,
 		search.RecordSearchCost(ctx, search.AddM, bytesRead)
 	}
 	atomic.AddUint64(&i.snapshot.parent.stats.TotTermSearchersStarted, uint64(1))
-	return oTFR, nil
 }
