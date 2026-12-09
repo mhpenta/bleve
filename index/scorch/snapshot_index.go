@@ -547,7 +547,11 @@ func (is *IndexSnapshot) DocCount() (uint64, error) {
 	return rv, nil
 }
 
-func (is *IndexSnapshot) Document(id string) (rv index.Document, err error) {
+func (is *IndexSnapshot) Document(id string) (index.Document, error) {
+	return is.document(id, "")
+}
+
+func (is *IndexSnapshot) document(id, onlyField string) (rv index.Document, err error) {
 	// FIXME could be done more efficiently directly, but reusing for simplicity
 	tfr, err := is.TermFieldReader(context.TODO(), []byte(id), "_id", false, false, false)
 	if err != nil {
@@ -570,32 +574,39 @@ func (is *IndexSnapshot) Document(id string) (rv index.Document, err error) {
 	}
 
 	segmentIndex, localDocNum := is.segmentIndexAndLocalDocNumFromGlobal(next.ID.Value())
-	return is.documentAt(id, segmentIndex, localDocNum)
+	return is.documentAt(id, segmentIndex, localDocNum, onlyField)
 }
 
 // DocumentForSearchHit loads stored fields using a search hit's position in this
 // snapshot. An internal ID is only a hint: a hit can come from another reader.
 func (is *IndexSnapshot) DocumentForSearchHit(id string, internalID index.IndexInternalID) (index.Document, error) {
+	return is.DocumentFieldForSearchHit(id, internalID, "")
+}
+
+// DocumentFieldForSearchHit loads one stored field, including repeated values.
+// An empty field loads all stored fields. StoredFieldsBytes includes all the
+// stored data visited, even for fields omitted from the returned document.
+func (is *IndexSnapshot) DocumentFieldForSearchHit(id string, internalID index.IndexInternalID, onlyField string) (index.Document, error) {
 	// Scorch encodes document numbers in eight bytes. Let Document handle
 	// missing hints and any field update affecting external ID lookups.
 	if len(internalID) != 8 || len(is.segment) == 0 || is.updatedFields["_id"] != nil {
-		return is.Document(id)
+		return is.document(id, onlyField)
 	}
 	segmentIndex, localDocNum := is.segmentIndexAndLocalDocNumFromGlobal(internalID.Value())
 
 	seg := is.segment[segmentIndex]
 	if localDocNum >= seg.segment.Count() || (seg.deleted != nil && seg.deleted.Contains(uint32(localDocNum))) {
-		return is.Document(id)
+		return is.document(id, onlyField)
 	}
 
 	storedID, err := seg.DocID(localDocNum)
 	if err != nil || storedID == nil || string(storedID) != id {
-		return is.Document(id)
+		return is.document(id, onlyField)
 	}
-	return is.documentAt(id, segmentIndex, localDocNum)
+	return is.documentAt(id, segmentIndex, localDocNum, onlyField)
 }
 
-func (is *IndexSnapshot) documentAt(id string, segmentIndex int, localDocNum uint64) (index.Document, error) {
+func (is *IndexSnapshot) documentAt(id string, segmentIndex int, localDocNum uint64, onlyField string) (index.Document, error) {
 	rvd := document.NewDocument(id)
 	err := is.segment[segmentIndex].VisitDocument(localDocNum, func(name string, typ byte, val []byte, pos []uint64) bool {
 		if name == "_id" {
@@ -606,6 +617,9 @@ func (is *IndexSnapshot) documentAt(id string, segmentIndex int, localDocNum uin
 		// However, ideally we'd need to track the compressed on-disk value
 		// Keeping that TODO for now until we have a cleaner way.
 		rvd.StoredFieldsSize += uint64(len(val))
+		if onlyField != "" && name != onlyField {
+			return true
+		}
 
 		// Skip fields that have been completely deleted or had their
 		// store data deleted

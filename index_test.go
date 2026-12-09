@@ -37,6 +37,7 @@ import (
 	"github.com/blevesearch/bleve/v2/index/upsidedown/store/null"
 	"github.com/blevesearch/bleve/v2/mapping"
 	"github.com/blevesearch/bleve/v2/search"
+	"github.com/blevesearch/bleve/v2/search/highlight"
 	"github.com/blevesearch/bleve/v2/search/query"
 	index "github.com/blevesearch/bleve_index_api"
 
@@ -1416,6 +1417,89 @@ func TestLoadStoredFieldsFromWrappedReader(t *testing.T) {
 	}
 	if got := hit.Fields["value"]; got != "wrapped-a" {
 		t.Fatalf("expected the wrapper's stored value, got %v", got)
+	}
+}
+
+// A custom highlighter may inspect stored fields other than the displayed one.
+type storedFieldObserver struct {
+	highlight.Highlighter
+	fields map[string]bool
+}
+
+func (h *storedFieldObserver) BestFragmentsInField(_ *search.DocumentMatch, d index.Document, _ string, _ int) []string {
+	d.VisitFields(func(f index.Field) { h.fields[f.Name()] = true })
+	return nil
+}
+
+func TestSingleStoredFieldForSearchHit(t *testing.T) {
+	m := NewIndexMapping()
+	m.StoreDynamic = true
+	idx, err := NewUsing(filepath.Join(t.TempDir(), "index"), m, scorch.Name, Config.DefaultKVStore, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	if err := idx.Index("a", map[string]interface{}{"tags": []string{"one", "two"}, "body": "other text"}); err != nil {
+		t.Fatal(err)
+	}
+	advanced, err := idx.Advanced()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := advanced.Reader()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	snap := r.(*scorch.IndexSnapshot)
+	id, err := snap.InternalID("a")
+	if err != nil || len(id) == 0 {
+		t.Fatalf("lookup: %x, %v", id, err)
+	}
+	full, err := snap.Document("a")
+	if err != nil || full == nil || full.StoredFieldsBytes() == 0 {
+		t.Fatalf("load full document: %v", err)
+	}
+	for _, hint := range []index.IndexInternalID{id, nil} {
+		projected, err := snap.DocumentFieldForSearchHit("a", hint, "tags")
+		if err != nil || projected == nil || projected.StoredFieldsBytes() != full.StoredFieldsBytes() {
+			t.Fatalf("projected field byte accounting for hint %x: %v", hint, err)
+		}
+		var tags []string
+		projected.VisitFields(func(f index.Field) {
+			if f.Name() != "tags" || !reflect.DeepEqual(f.ArrayPositions(), []uint64{uint64(len(tags))}) {
+				t.Fatalf("unexpected field %s at %v", f.Name(), f.ArrayPositions())
+			}
+			tags = append(tags, string(f.Value()))
+		})
+		if !reflect.DeepEqual(tags, []string{"one", "two"}) {
+			t.Fatalf("projected tags: %v", tags)
+		}
+	}
+
+	tags := []interface{}{"one", "two"}
+	all := map[string]interface{}{"tags": tags, "body": "other text"}
+	for _, tc := range []struct {
+		fields []string
+		want   map[string]interface{}
+	}{
+		{[]string{"tags"}, map[string]interface{}{"tags": tags}},
+		{[]string{"missing"}, nil},
+		{[]string{"*"}, all},
+		{[]string{"body", "tags"}, all},
+	} {
+		hit := &search.DocumentMatch{ID: "a", IndexInternalID: id}
+		err, n := LoadAndHighlightFields(hit, &SearchRequest{Fields: tc.fields}, "", r, nil)
+		if err != nil || n != full.StoredFieldsBytes() || !reflect.DeepEqual(hit.Fields, tc.want) {
+			t.Fatalf("fields %v: got %v, %d bytes, error %v", tc.fields, hit.Fields, n, err)
+		}
+	}
+	observer := &storedFieldObserver{fields: map[string]bool{}}
+	req := &SearchRequest{Fields: []string{"tags"}, Highlight: &HighlightRequest{Fields: []string{"tags"}}}
+	hit := &search.DocumentMatch{ID: "a", IndexInternalID: id}
+	err, _ = LoadAndHighlightFields(hit, req, "", r, observer)
+	if err != nil || !observer.fields["body"] || !observer.fields["tags"] {
+		t.Fatalf("highlighter observed %v, error %v", observer.fields, err)
 	}
 }
 

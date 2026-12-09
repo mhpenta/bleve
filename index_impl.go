@@ -1118,7 +1118,12 @@ func LoadAndHighlightFields(hit *search.DocumentMatch, req *SearchRequest,
 		var doc index.Document
 		var err error
 		if snapshot, ok := r.(*scorch.IndexSnapshot); ok {
-			doc, err = snapshot.DocumentForSearchHit(hit.ID, hit.IndexInternalID)
+			// A custom highlighter can inspect any stored field in the document.
+			var onlyField string
+			if highlighter == nil && len(req.Fields) == 1 && req.Fields[0] != "*" {
+				onlyField = req.Fields[0]
+			}
+			doc, err = snapshot.DocumentFieldForSearchHit(hit.ID, hit.IndexInternalID, onlyField)
 		} else {
 			doc, err = r.Document(hit.ID)
 		}
