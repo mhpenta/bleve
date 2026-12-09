@@ -569,12 +569,35 @@ func (is *IndexSnapshot) Document(id string) (rv index.Document, err error) {
 		return nil, nil
 	}
 
-	docNum := next.ID.Value()
-	segmentIndex, localDocNum := is.segmentIndexAndLocalDocNumFromGlobal(docNum)
+	segmentIndex, localDocNum := is.segmentIndexAndLocalDocNumFromGlobal(next.ID.Value())
+	return is.documentAt(id, segmentIndex, localDocNum)
+}
 
+// DocumentForSearchHit loads stored fields using a search hit's position in this
+// snapshot. An internal ID is only a hint: a hit can come from another reader.
+func (is *IndexSnapshot) DocumentForSearchHit(id string, internalID index.IndexInternalID) (index.Document, error) {
+	// Scorch encodes document numbers in eight bytes. Let Document handle
+	// missing hints and any field update affecting external ID lookups.
+	if len(internalID) != 8 || len(is.segment) == 0 || is.updatedFields["_id"] != nil {
+		return is.Document(id)
+	}
+	segmentIndex, localDocNum := is.segmentIndexAndLocalDocNumFromGlobal(internalID.Value())
+
+	seg := is.segment[segmentIndex]
+	if localDocNum >= seg.segment.Count() || (seg.deleted != nil && seg.deleted.Contains(uint32(localDocNum))) {
+		return is.Document(id)
+	}
+
+	storedID, err := seg.DocID(localDocNum)
+	if err != nil || storedID == nil || string(storedID) != id {
+		return is.Document(id)
+	}
+	return is.documentAt(id, segmentIndex, localDocNum)
+}
+
+func (is *IndexSnapshot) documentAt(id string, segmentIndex int, localDocNum uint64) (index.Document, error) {
 	rvd := document.NewDocument(id)
-
-	err = is.segment[segmentIndex].VisitDocument(localDocNum, func(name string, typ byte, val []byte, pos []uint64) bool {
+	err := is.segment[segmentIndex].VisitDocument(localDocNum, func(name string, typ byte, val []byte, pos []uint64) bool {
 		if name == "_id" {
 			return true
 		}

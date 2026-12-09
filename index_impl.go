@@ -1115,7 +1115,13 @@ func LoadAndHighlightFields(hit *search.DocumentMatch, req *SearchRequest,
 ) (error, uint64) {
 	var totalStoredFieldsBytes uint64
 	if len(req.Fields) > 0 || highlighter != nil {
-		doc, err := r.Document(hit.ID)
+		var doc index.Document
+		var err error
+		if snapshot, ok := r.(*scorch.IndexSnapshot); ok {
+			doc, err = snapshot.DocumentForSearchHit(hit.ID, hit.IndexInternalID)
+		} else {
+			doc, err = r.Document(hit.ID)
+		}
 		if err == nil && doc != nil {
 			if len(req.Fields) > 0 && hit.Fields == nil {
 				totalStoredFieldsBytes = doc.StoredFieldsBytes()

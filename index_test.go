@@ -1396,6 +1396,29 @@ func (s *sawDataWriter) Write(p []byte) (n int, err error) {
 	return len(p), nil
 }
 
+// Search can use a reader that overrides Scorch's stored document view.
+type storedFieldReaderWrapper struct {
+	*scorch.IndexSnapshot
+}
+
+func (r *storedFieldReaderWrapper) Document(id string) (index.Document, error) {
+	doc := document.NewDocument(id)
+	doc.AddField(document.NewTextFieldWithIndexingOptions("value", nil, []byte("wrapped-"+id), index.StoreField))
+	return doc, nil
+}
+
+func TestLoadStoredFieldsFromWrappedReader(t *testing.T) {
+	hit := &search.DocumentMatch{ID: "a", IndexInternalID: index.NewIndexInternalID(nil, 0)}
+	req := &SearchRequest{Fields: []string{"value"}}
+	err, _ := LoadAndHighlightFields(hit, req, "", &storedFieldReaderWrapper{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hit.Fields["value"]; got != "wrapped-a" {
+		t.Fatalf("expected the wrapper's stored value, got %v", got)
+	}
+}
+
 func TestStoredFieldPreserved(t *testing.T) {
 	tmpIndexPath := createTmpIndexPath(t)
 	defer cleanupTmpIndexPath(t, tmpIndexPath)
