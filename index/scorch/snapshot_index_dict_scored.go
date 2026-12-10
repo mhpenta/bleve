@@ -265,10 +265,13 @@ type scoredTermSetReader struct {
 	lastPos   []int
 	segItrs   [][]segment.PostingsIterator
 
-	hasVisited bool
-	maxVisited uint64
-	bytesRead  uint64
-	closed     bool
+	hasVisited   bool
+	maxVisited   uint64
+	pending      bool
+	pendingSeg   int
+	pendingLocal uint64
+	bytesRead    uint64
+	closed       bool
 }
 
 func (r *scoredTermSetReader) TermCounts() []uint64 {
@@ -313,6 +316,7 @@ func (r *scoredTermSetReader) reset() {
 	}
 	r.hasVisited = false
 	r.maxVisited = 0
+	r.pending = false
 }
 
 func (r *scoredTermSetReader) ensureUnionIter(segIdx int) roaring.IntPeekable {
@@ -329,6 +333,7 @@ func (r *scoredTermSetReader) ensureUnionIter(segIdx int) roaring.IntPeekable {
 }
 
 func (r *scoredTermSetReader) Next(dst []search.ScoredTermMatch) ([]search.ScoredTermMatch, error) {
+	r.pending = false
 	for r.segOffset < len(r.entry.unionBitmaps) {
 		it := r.ensureUnionIter(r.segOffset)
 		if it == nil || !it.HasNext() {
@@ -343,6 +348,7 @@ func (r *scoredTermSetReader) Next(dst []search.ScoredTermMatch) ([]search.Score
 
 func (r *scoredTermSetReader) Advance(id index.IndexInternalID,
 	dst []search.ScoredTermMatch) ([]search.ScoredTermMatch, error) {
+	r.pending = false
 	num := id.Value()
 	if r.hasVisited && num <= r.maxVisited {
 		r.reset()
@@ -368,6 +374,72 @@ func (r *scoredTermSetReader) Advance(id index.IndexInternalID,
 	}
 	r.segOffset = segIdx + 1
 	return r.Next(dst)
+}
+
+func (r *scoredTermSetReader) NextDocID(dst index.IndexInternalID) (index.IndexInternalID, bool, error) {
+	for r.segOffset < len(r.entry.unionBitmaps) {
+		it := r.ensureUnionIter(r.segOffset)
+		if it == nil || !it.HasNext() {
+			r.segOffset++
+			continue
+		}
+		localDoc := uint64(it.Next())
+		globalDoc := localDoc + r.snapshot.offsets[r.segOffset]
+		r.hasVisited = true
+		if globalDoc > r.maxVisited {
+			r.maxVisited = globalDoc
+		}
+		r.pending = true
+		r.pendingSeg = r.segOffset
+		r.pendingLocal = localDoc
+		return index.NewIndexInternalID(dst, globalDoc), true, nil
+	}
+	r.pending = false
+	return nil, false, nil
+}
+
+func (r *scoredTermSetReader) AdvanceDocID(id index.IndexInternalID,
+	dst index.IndexInternalID) (index.IndexInternalID, bool, error) {
+	num := id.Value()
+	if r.hasVisited && num <= r.maxVisited {
+		r.reset()
+	}
+	r.hasVisited = true
+	if num > r.maxVisited {
+		r.maxVisited = num
+	}
+
+	segIdx, localDoc := r.snapshot.segmentIndexAndLocalDocNumFromGlobal(num)
+	if segIdx >= len(r.entry.unionBitmaps) {
+		return nil, false, fmt.Errorf("computed segment index %d out of bounds %d",
+			segIdx, len(r.entry.unionBitmaps))
+	}
+	r.segOffset = segIdx
+	it := r.ensureUnionIter(segIdx)
+	if it != nil {
+		it.AdvanceIfNeeded(uint32(localDoc))
+		if it.HasNext() {
+			foundLocal := uint64(it.Next())
+			globalDoc := foundLocal + r.snapshot.offsets[segIdx]
+			if globalDoc > r.maxVisited {
+				r.maxVisited = globalDoc
+			}
+			r.pending = true
+			r.pendingSeg = segIdx
+			r.pendingLocal = foundLocal
+			return index.NewIndexInternalID(dst, globalDoc), true, nil
+		}
+	}
+	r.segOffset = segIdx + 1
+	return r.NextDocID(dst)
+}
+
+func (r *scoredTermSetReader) DecodeCurrent(dst []search.ScoredTermMatch) ([]search.ScoredTermMatch, error) {
+	if !r.pending {
+		return nil, nil
+	}
+	r.pending = false
+	return r.matchDoc(r.pendingSeg, r.pendingLocal, dst)
 }
 
 func (r *scoredTermSetReader) matchDoc(segIdx int, localDoc uint64,

@@ -800,6 +800,7 @@ func (is *IndexSnapshot) TermFieldReader(ctx context.Context, term []byte, field
 	}
 	// ONLY update the bytes read value beyond this point for this TFR if scoring is enabled
 	rv.updateBytesRead = rv.includeFreq || rv.includeNorm || rv.includeTermVectors
+	rv.pendingLazy = false
 	atomic.AddUint64(&is.parent.stats.TotTermSearchersStarted, uint64(1))
 	return rv, nil
 }
@@ -871,6 +872,7 @@ func (is *IndexSnapshot) recycleTermFieldReader(tfr *IndexSnapshotTermFieldReade
 	}
 	if len(is.fieldTFRs[tfr.field]) < is.getFieldTFRCacheThreshold() {
 		tfr.bytesRead = 0
+		tfr.pendingLazy = false
 		is.fieldTFRs[tfr.field] = append(is.fieldTFRs[tfr.field], tfr)
 	}
 	is.m2.Unlock()

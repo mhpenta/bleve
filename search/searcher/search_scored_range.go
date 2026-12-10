@@ -39,8 +39,15 @@ func init() {
 // term-vector locations as a DisjunctionSearcher over one TermSearcher per
 // term, without opening a TermFieldReader per term or maintaining a heap of
 // lagging term iterators.
+type lazyScoredTermSetReader interface {
+	NextDocID(dst index.IndexInternalID) (index.IndexInternalID, bool, error)
+	AdvanceDocID(id index.IndexInternalID, dst index.IndexInternalID) (index.IndexInternalID, bool, error)
+	DecodeCurrent(dst []search.ScoredTermMatch) ([]search.ScoredTermMatch, error)
+}
+
 type scoredRangeSearcher struct {
 	reader      search.ScoredTermSetReader
+	lazyReader  lazyScoredTermSetReader
 	termScorers []*scorer.TermQueryScorer
 	disjScorer  *scorer.DisjunctionQueryScorer
 	totalCount  uint64
@@ -124,8 +131,10 @@ func newScoredRangeSearcher(ctx context.Context, indexReader index.IndexReader,
 		maxMatch = len(terms)
 	}
 
+	lazyReader, _ := reader.(lazyScoredTermSetReader)
 	rv := &scoredRangeSearcher{
 		reader:      reader,
+		lazyReader:  lazyReader,
 		termScorers: termScorers,
 		disjScorer:  scorer.NewDisjunctionQueryScorer(options),
 		totalCount:  totalCount,
@@ -248,6 +257,47 @@ func (s *scoredRangeSearcher) Advance(ctx *search.SearchContext,
 	}
 	s.matchBuf = matches
 	return s.scoreMatches(ctx, matches), nil
+}
+
+func (s *scoredRangeSearcher) NextDocID(_ *search.SearchContext, dst index.IndexInternalID) (index.IndexInternalID, bool, error) {
+	if s.lazyReader != nil {
+		return s.lazyReader.NextDocID(dst)
+	}
+	matches, err := s.reader.Next(s.matchBuf)
+	if err != nil || len(matches) == 0 {
+		s.matchBuf = s.matchBuf[:0]
+		return nil, false, err
+	}
+	s.matchBuf = matches
+	return index.NewIndexInternalIDFrom(dst, matches[0].Doc.ID), true, nil
+}
+
+func (s *scoredRangeSearcher) AdvanceDocID(_ *search.SearchContext, ID index.IndexInternalID, dst index.IndexInternalID) (index.IndexInternalID, bool, error) {
+	if s.lazyReader != nil {
+		return s.lazyReader.AdvanceDocID(ID, dst)
+	}
+	matches, err := s.reader.Advance(ID, s.matchBuf)
+	if err != nil || len(matches) == 0 {
+		s.matchBuf = s.matchBuf[:0]
+		return nil, false, err
+	}
+	s.matchBuf = matches
+	return index.NewIndexInternalIDFrom(dst, matches[0].Doc.ID), true, nil
+}
+
+func (s *scoredRangeSearcher) ConfirmCurrent(ctx *search.SearchContext) (*search.DocumentMatch, error) {
+	if s.lazyReader != nil {
+		matches, err := s.lazyReader.DecodeCurrent(s.matchBuf)
+		if err != nil || len(matches) == 0 {
+			return nil, err
+		}
+		s.matchBuf = matches
+		return s.scoreMatches(ctx, matches), nil
+	}
+	if len(s.matchBuf) == 0 {
+		return nil, nil
+	}
+	return s.scoreMatches(ctx, s.matchBuf), nil
 }
 
 func (s *scoredRangeSearcher) Close() error {

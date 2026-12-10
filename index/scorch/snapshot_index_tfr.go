@@ -54,6 +54,13 @@ type IndexSnapshotTermFieldReader struct {
 	// value after creation of the TFR while iterating our postings
 	// lists
 	updateBytesRead bool
+	pendingLazy     bool
+}
+
+type lazyDocNumPostingsIterator interface {
+	NextDocNum() (uint64, bool, error)
+	AdvanceDocNum(docNum uint64) (uint64, bool, error)
+	DecodeCurrent() (segment.Posting, error)
 }
 
 func (i *IndexSnapshotTermFieldReader) incrementBytesRead(val uint64) {
@@ -82,6 +89,7 @@ func (i *IndexSnapshotTermFieldReader) Size() int {
 }
 
 func (i *IndexSnapshotTermFieldReader) Next(preAlloced *index.TermFieldDoc) (*index.TermFieldDoc, error) {
+	i.pendingLazy = false
 	rv := preAlloced
 	if rv == nil {
 		rv = &index.TermFieldDoc{}
@@ -156,7 +164,7 @@ func (i *IndexSnapshotTermFieldReader) postingToTermFieldDoc(next segment.Postin
 func (i *IndexSnapshotTermFieldReader) Advance(ID index.IndexInternalID, preAlloced *index.TermFieldDoc) (*index.TermFieldDoc, error) {
 	// FIXME do something better
 	// for now, if we need to seek backwards, then restart from the beginning
-	if i.currPosting != nil && i.currID.Compare(ID) >= 0 {
+	if (i.currPosting != nil || i.pendingLazy) && i.currID.Compare(ID) >= 0 {
 		// Check if the TFR is a special unadorned composite optimization.
 		// Such a TFR will NOT have a valid `term` or `field` set, making it
 		// impossible for the TFR to replace itself with a new one.
@@ -181,6 +189,7 @@ func (i *IndexSnapshotTermFieldReader) Advance(ID index.IndexInternalID, preAllo
 			}
 		}
 	}
+	i.pendingLazy = false
 	num := ID.Value()
 	segIndex, ldocNum := i.snapshot.segmentIndexAndLocalDocNumFromGlobal(num)
 	if segIndex >= len(i.snapshot.segment) {
@@ -208,6 +217,145 @@ func (i *IndexSnapshotTermFieldReader) Advance(ID index.IndexInternalID, preAllo
 	i.postingToTermFieldDoc(next, preAlloced)
 	i.currID = preAlloced.ID
 	i.currPosting = next
+	return preAlloced, nil
+}
+
+// NextDocID advances to the next document ID without decoding freq/norm/locations.
+// Call DecodeCurrent to materialize the TermFieldDoc when needed.
+func (i *IndexSnapshotTermFieldReader) NextDocID(dst index.IndexInternalID) (index.IndexInternalID, bool, error) {
+	for i.segmentOffset < len(i.iterators) {
+		curItr := i.iterators[i.segmentOffset]
+		if lazy, ok := curItr.(lazyDocNumPostingsIterator); ok {
+			nnum, found, err := lazy.NextDocNum()
+			if err != nil {
+				return nil, false, err
+			}
+			if found {
+				globalOffset := i.snapshot.offsets[i.segmentOffset]
+				i.currID = index.NewIndexInternalID(i.currID, nnum+globalOffset)
+				i.currPosting = nil
+				i.pendingLazy = true
+				return index.NewIndexInternalIDFrom(dst, i.currID), true, nil
+			}
+		} else {
+			var prevBytesRead uint64
+			if i.updateBytesRead {
+				prevBytesRead = curItr.BytesRead()
+			}
+			next, err := curItr.Next()
+			if err != nil {
+				return nil, false, err
+			}
+			if next != nil {
+				globalOffset := i.snapshot.offsets[i.segmentOffset]
+				i.currID = index.NewIndexInternalID(i.currID, next.Number()+globalOffset)
+				i.currPosting = next
+				i.pendingLazy = false
+				if i.updateBytesRead {
+					bytesRead := curItr.BytesRead()
+					if bytesRead > prevBytesRead {
+						i.incrementBytesRead(bytesRead - prevBytesRead)
+					}
+				}
+				return index.NewIndexInternalIDFrom(dst, i.currID), true, nil
+			}
+		}
+		i.segmentOffset++
+	}
+	i.currPosting = nil
+	i.pendingLazy = false
+	return nil, false, nil
+}
+
+// AdvanceDocID advances to the first document ID >= ID without decoding freq/norm/locations.
+// Call DecodeCurrent to materialize the TermFieldDoc when needed.
+func (i *IndexSnapshotTermFieldReader) AdvanceDocID(ID index.IndexInternalID, dst index.IndexInternalID) (index.IndexInternalID, bool, error) {
+	if (i.currPosting != nil || i.pendingLazy) && i.currID.Compare(ID) >= 0 {
+		if !i.unadorned {
+			i2, err := i.snapshot.TermFieldReader(context.TODO(), i.term, i.field,
+				i.includeFreq, i.includeNorm, i.includeTermVectors)
+			if err != nil {
+				return nil, false, err
+			}
+			_ = i.Close()
+			*i = *(i2.(*IndexSnapshotTermFieldReader))
+		} else {
+			for _, iter := range i.iterators {
+				if optimizedIterator, ok := iter.(ResetablePostingsIterator); ok {
+					optimizedIterator.ResetIterator()
+				}
+			}
+			i.currPosting = nil
+			i.pendingLazy = false
+		}
+	}
+	num := ID.Value()
+	segIndex, ldocNum := i.snapshot.segmentIndexAndLocalDocNumFromGlobal(num)
+	if segIndex >= len(i.snapshot.segment) {
+		return nil, false, fmt.Errorf("computed segment index %d out of bounds %d",
+			segIndex, len(i.snapshot.segment))
+	}
+	i.segmentOffset = segIndex
+	curItr := i.iterators[segIndex]
+	if lazy, ok := curItr.(lazyDocNumPostingsIterator); ok {
+		nnum, found, err := lazy.AdvanceDocNum(ldocNum)
+		if err != nil {
+			return nil, false, err
+		}
+		if !found {
+			i.segmentOffset++
+			return i.NextDocID(dst)
+		}
+		i.currID = index.NewIndexInternalID(i.currID, nnum+i.snapshot.offsets[segIndex])
+		i.currPosting = nil
+		i.pendingLazy = true
+		return index.NewIndexInternalIDFrom(dst, i.currID), true, nil
+	}
+
+	next, err := curItr.Advance(ldocNum)
+	if err != nil {
+		return nil, false, err
+	}
+	if next == nil {
+		i.segmentOffset++
+		return i.NextDocID(dst)
+	}
+	i.currID = index.NewIndexInternalID(i.currID, next.Number()+i.snapshot.offsets[segIndex])
+	i.currPosting = next
+	i.pendingLazy = false
+	return index.NewIndexInternalIDFrom(dst, i.currID), true, nil
+}
+
+// DecodeCurrent materializes the TermFieldDoc for the document positioned by
+// the most recent NextDocID or AdvanceDocID call.
+func (i *IndexSnapshotTermFieldReader) DecodeCurrent(preAlloced *index.TermFieldDoc) (*index.TermFieldDoc, error) {
+	if preAlloced == nil {
+		preAlloced = &index.TermFieldDoc{}
+	}
+	if i.pendingLazy {
+		i.pendingLazy = false
+		curItr := i.iterators[i.segmentOffset]
+		var prevBytesRead uint64
+		if i.updateBytesRead {
+			prevBytesRead = curItr.BytesRead()
+		}
+		next, err := curItr.(lazyDocNumPostingsIterator).DecodeCurrent()
+		if err != nil {
+			return nil, err
+		}
+		if i.updateBytesRead {
+			bytesRead := curItr.BytesRead()
+			if bytesRead > prevBytesRead {
+				i.incrementBytesRead(bytesRead - prevBytesRead)
+			}
+		}
+		i.currPosting = next
+	}
+	if i.currPosting == nil {
+		return nil, nil
+	}
+	preAlloced.ID = index.NewIndexInternalIDFrom(preAlloced.ID, i.currID)
+	i.postingToTermFieldDoc(i.currPosting, preAlloced)
 	return preAlloced, nil
 }
 

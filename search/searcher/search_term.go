@@ -33,11 +33,19 @@ func init() {
 	reflectStaticSizeTermSearcher = int(reflect.TypeOf(ts).Size())
 }
 
+type lazyTermFieldReader interface {
+	NextDocID(dst index.IndexInternalID) (index.IndexInternalID, bool, error)
+	AdvanceDocID(id index.IndexInternalID, dst index.IndexInternalID) (index.IndexInternalID, bool, error)
+	DecodeCurrent(preAlloced *index.TermFieldDoc) (*index.TermFieldDoc, error)
+}
+
 type TermSearcher struct {
 	indexReader index.IndexReader
 	reader      index.TermFieldReader
+	lazyReader  lazyTermFieldReader
 	scorer      *scorer.TermQueryScorer
 	tfd         index.TermFieldDoc
+	pendingTFD  *index.TermFieldDoc
 }
 
 func NewTermSearcher(ctx context.Context, indexReader index.IndexReader,
@@ -178,9 +186,11 @@ func newTermSearcherFromReader(ctx context.Context, indexReader index.IndexReade
 		}
 	}
 	scorer := scorer.NewTermQueryScorer(term, field, boost, count, reader.Count(), avgDocLength, options)
+	lazyReader, _ := reader.(lazyTermFieldReader)
 	return &TermSearcher{
 		indexReader: indexReader,
 		reader:      reader,
+		lazyReader:  lazyReader,
 		scorer:      scorer,
 	}, nil
 }
@@ -285,6 +295,50 @@ func (s *TermSearcher) Advance(ctx *search.SearchContext, ID index.IndexInternal
 
 	// return doc match
 	return docMatch, nil
+}
+
+func (s *TermSearcher) NextDocID(_ *search.SearchContext, dst index.IndexInternalID) (index.IndexInternalID, bool, error) {
+	if s.lazyReader != nil {
+		return s.lazyReader.NextDocID(dst)
+	}
+	termMatch, err := s.reader.Next(s.tfd.Reset())
+	if err != nil || termMatch == nil {
+		s.pendingTFD = nil
+		return nil, false, err
+	}
+	s.pendingTFD = termMatch
+	return index.NewIndexInternalIDFrom(dst, termMatch.ID), true, nil
+}
+
+func (s *TermSearcher) AdvanceDocID(_ *search.SearchContext, ID index.IndexInternalID, dst index.IndexInternalID) (index.IndexInternalID, bool, error) {
+	if s.lazyReader != nil {
+		return s.lazyReader.AdvanceDocID(ID, dst)
+	}
+	termMatch, err := s.reader.Advance(ID, s.tfd.Reset())
+	if err != nil || termMatch == nil {
+		s.pendingTFD = nil
+		return nil, false, err
+	}
+	s.pendingTFD = termMatch
+	return index.NewIndexInternalIDFrom(dst, termMatch.ID), true, nil
+}
+
+func (s *TermSearcher) ConfirmCurrent(ctx *search.SearchContext) (*search.DocumentMatch, error) {
+	var termMatch *index.TermFieldDoc
+	var err error
+	if s.lazyReader != nil {
+		termMatch, err = s.lazyReader.DecodeCurrent(s.tfd.Reset())
+		if err != nil || termMatch == nil {
+			return nil, err
+		}
+	} else {
+		termMatch = s.pendingTFD
+		s.pendingTFD = nil
+		if termMatch == nil {
+			return nil, nil
+		}
+	}
+	return s.scorer.Score(ctx, termMatch), nil
 }
 
 func (s *TermSearcher) Close() error {
