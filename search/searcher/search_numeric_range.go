@@ -110,11 +110,29 @@ func NewNumericRangeSearcher(ctx context.Context, indexReader index.IndexReader,
 		}
 	}
 
+	var scored search.ScoredTermSetReader
+	if unadorned == nil && len(terms) > 1 && !tooManyClauses(len(terms)) &&
+		!termSearchersLimited(ctx) && !disjunctionOverKNN(ctx) &&
+		!fieldHasSynonyms(ctx, field) && options.Score != "none" {
+		if sr, ok := fieldDict.(search.ScoredTermsReader); ok {
+			scored, err = sr.ScoredTermsReader(ctx, terms, options.IncludeTermVectors)
+			if err != nil {
+				if fd, ok := fieldDict.(index.FieldDict); ok {
+					_ = fd.Close()
+				}
+				return nil, err
+			}
+		}
+	}
+
 	if fieldDict != nil {
 		if fd, ok := fieldDict.(index.FieldDict); ok {
 			if err = fd.Close(); err != nil {
 				if unadorned != nil {
 					_ = unadorned.Close()
+				}
+				if scored != nil {
+					_ = scored.Close()
 				}
 				return nil, err
 			}
@@ -163,8 +181,30 @@ func NewNumericRangeSearcher(ctx context.Context, indexReader index.IndexReader,
 		return s, nil
 	}
 
+	if scored != nil {
+		s, err := newScoredRangeSearcher(ctx, indexReader, scored, terms, field,
+			boost, options)
+		if err != nil {
+			_ = scored.Close()
+			return nil, err
+		}
+		return s, nil
+	}
+
 	return NewMultiTermSearcherBytes(ctx, indexReader, terms, field,
 		boost, options, true)
+}
+
+func fieldHasSynonyms(ctx context.Context, field string) bool {
+	if ctx == nil {
+		return false
+	}
+	if fts, ok := ctx.Value(search.FieldTermSynonymMapKey).(search.FieldTermSynonymMap); ok {
+		if ts, exists := fts[field]; exists && len(ts) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // unadornedTermsReader is implemented by field dictionaries that can build,

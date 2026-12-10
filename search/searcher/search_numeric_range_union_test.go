@@ -242,19 +242,24 @@ func TestNumericRangeScorelessUnionFallbacks(t *testing.T) {
 		t.Fatalf("direct union: %d term searchers started", n)
 	}
 	for name, tc := range map[string]struct {
-		ctx  context.Context
-		opts search.SearcherOptions
-		off  bool
+		ctx       context.Context
+		opts      search.SearcherOptions
+		off       bool
+		scoredOff bool
 	}{
-		"scored":                    {context.Background(), search.SearcherOptions{}, false},
-		"term vectors":              {context.Background(), search.SearcherOptions{Score: "none", IncludeTermVectors: true}, false},
-		"disjunction over kNN":      {context.WithValue(context.Background(), search.IncludeScoreBreakdownKey, true), search.SearcherOptions{Score: "none"}, false},
-		"optimization switched off": {context.Background(), search.SearcherOptions{Score: "none"}, true},
-		"term searcher limit":       {ctxWithTermSearcherLimit(1 << 20), search.SearcherOptions{Score: "none"}, false},
+		"scored (scored optimization off)": {context.Background(), search.SearcherOptions{}, false, true},
+		"term vectors":                     {context.Background(), search.SearcherOptions{Score: "none", IncludeTermVectors: true}, false, false},
+		"disjunction over kNN":             {context.WithValue(context.Background(), search.IncludeScoreBreakdownKey, true), search.SearcherOptions{Score: "none"}, false, false},
+		"optimization switched off":        {context.Background(), search.SearcherOptions{Score: "none"}, true, false},
+		"term searcher limit":              {ctxWithTermSearcherLimit(1 << 20), search.SearcherOptions{Score: "none"}, false, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			scorch.OptimizeDisjunctionUnadorned = !tc.off
-			defer func() { scorch.OptimizeDisjunctionUnadorned = true }()
+			scorch.OptimizeScoredDisjunction = !tc.scoredOff
+			defer func() {
+				scorch.OptimizeDisjunctionUnadorned = true
+				scorch.OptimizeScoredDisjunction = true
+			}()
 			got, n := build(tc.ctx, tc.opts)
 			if n <= 1 {
 				t.Errorf("%d term searchers started; want the generic path", n)
