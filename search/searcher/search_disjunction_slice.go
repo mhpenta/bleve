@@ -45,6 +45,10 @@ type DisjunctionSliceSearcher struct {
 	min                    int
 	matching               []*search.DocumentMatch
 	matchingIdxs           []int
+	needNext               []int
+	exhausted              []bool
+	lastID                 index.IndexInternalID
+	hasLastID              bool
 	initialized            bool
 	bytesRead              uint64
 }
@@ -96,6 +100,8 @@ func newDisjunctionSliceSearcher(ctx context.Context, indexReader index.IndexRea
 
 		matching:     make([]*search.DocumentMatch, len(searchers)),
 		matchingIdxs: make([]int, len(searchers)),
+		needNext:     make([]int, 0, len(searchers)),
+		exhausted:    make([]bool, len(searchers)),
 	}
 	rv.computeQueryNorm()
 	return &rv, nil
@@ -152,6 +158,7 @@ func (s *DisjunctionSliceSearcher) initSearchers(ctx *search.SearchContext) erro
 		if err != nil {
 			return err
 		}
+		s.exhausted[i] = s.currs[i] == nil
 	}
 
 	err = s.updateMatches()
@@ -161,6 +168,22 @@ func (s *DisjunctionSliceSearcher) initSearchers(ctx *search.SearchContext) erro
 
 	s.initialized = true
 	return nil
+}
+
+func (s *DisjunctionSliceSearcher) flushNeedNext(ctx *search.SearchContext) error {
+	if len(s.needNext) == 0 {
+		return nil
+	}
+	var err error
+	for _, i := range s.needNext {
+		s.currs[i], err = s.searchers[i].Next(ctx)
+		if err != nil {
+			return err
+		}
+		s.exhausted[i] = s.currs[i] == nil
+	}
+	s.needNext = s.needNext[:0]
+	return s.updateMatches()
 }
 
 func (s *DisjunctionSliceSearcher) updateMatches() error {
@@ -216,14 +239,16 @@ func (s *DisjunctionSliceSearcher) Next(ctx *search.SearchContext) (
 		if err != nil {
 			return nil, err
 		}
+	} else if len(s.needNext) > 0 {
+		if err := s.flushNeedNext(ctx); err != nil {
+			return nil, err
+		}
 	}
 	var err error
 	var rv *search.DocumentMatch
 
-	found := false
-	for !found && len(s.matching) > 0 {
+	for len(s.matching) > 0 {
 		if len(s.matching) >= s.min {
-			found = true
 			if s.retrieveScoreBreakdown {
 				// just return score and expl breakdown here, since it is a disjunction over knn searchers,
 				// and the final score and expl is calculated in the knn collector
@@ -232,18 +257,31 @@ func (s *DisjunctionSliceSearcher) Next(ctx *search.SearchContext) (
 				// score this match
 				rv = s.scorer.Score(ctx, s.matching, len(s.matching), s.numSearchers)
 			}
+			s.lastID = index.NewIndexInternalIDFrom(s.lastID, rv.IndexInternalID)
+			s.hasLastID = true
+			// Defer calling Next() on the matched children so a subsequent
+			// Advance(ID) leaps them directly without decoding intermediate docs.
+			s.needNext = append(s.needNext[:0], s.matchingIdxs...)
+			for _, i := range s.matchingIdxs {
+				if s.currs[i] != rv {
+					ctx.DocumentMatchPool.Put(s.currs[i])
+				}
+				s.currs[i] = nil
+			}
+			s.matching = s.matching[:0]
+			s.matchingIdxs = s.matchingIdxs[:0]
+			return rv, nil
 		}
 
-		// invoke next on all the matching searchers
+		// Below min: advance all matched children via Next() and keep scanning.
 		for _, i := range s.matchingIdxs {
 			searcher := s.searchers[i]
-			if s.currs[i] != rv {
-				ctx.DocumentMatchPool.Put(s.currs[i])
-			}
+			ctx.DocumentMatchPool.Put(s.currs[i])
 			s.currs[i], err = searcher.Next(ctx)
 			if err != nil {
 				return nil, err
 			}
+			s.exhausted[i] = s.currs[i] == nil
 		}
 
 		err = s.updateMatches()
@@ -251,31 +289,54 @@ func (s *DisjunctionSliceSearcher) Next(ctx *search.SearchContext) (
 			return nil, err
 		}
 	}
-	return rv, nil
+	return nil, nil
 }
 
 func (s *DisjunctionSliceSearcher) Advance(ctx *search.SearchContext,
 	ID index.IndexInternalID,
 ) (*search.DocumentMatch, error) {
+	var err error
 	if !s.initialized {
-		err := s.initSearchers(ctx)
-		if err != nil {
+		for i, searcher := range s.searchers {
+			s.currs[i], err = searcher.Advance(ctx, ID)
+			if err != nil {
+				return nil, err
+			}
+			s.exhausted[i] = s.currs[i] == nil
+		}
+		s.initialized = true
+		if err = s.updateMatches(); err != nil {
 			return nil, err
 		}
+		return s.Next(ctx)
 	}
-	// get all searchers pointing at their first match
-	var err error
+
+	forward := !s.hasLastID || ID.Compare(s.lastID) > 0
+	if len(s.needNext) > 0 {
+		if !forward {
+			if err = s.flushNeedNext(ctx); err != nil {
+				return nil, err
+			}
+		} else {
+			s.needNext = s.needNext[:0]
+		}
+	}
+
 	for i, searcher := range s.searchers {
 		if s.currs[i] != nil {
 			if s.currs[i].IndexInternalID.Compare(ID) >= 0 {
 				continue
 			}
 			ctx.DocumentMatchPool.Put(s.currs[i])
+			s.currs[i] = nil
+		} else if forward && s.exhausted[i] {
+			continue
 		}
 		s.currs[i], err = searcher.Advance(ctx, ID)
 		if err != nil {
 			return nil, err
 		}
+		s.exhausted[i] = s.currs[i] == nil
 	}
 
 	err = s.updateMatches()

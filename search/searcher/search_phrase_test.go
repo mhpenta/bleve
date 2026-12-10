@@ -139,7 +139,7 @@ func TestMultiPhraseSearch(t *testing.T) {
 		next, err := searcher.Next(ctx)
 		var actualIds [][]byte
 		for err == nil && next != nil {
-			actualIds = append(actualIds, next.IndexInternalID)
+			actualIds = append(actualIds, append([]byte(nil), next.IndexInternalID...))
 			ctx.DocumentMatchPool.Put(next)
 			next, err = searcher.Next(ctx)
 		}
@@ -214,7 +214,7 @@ func TestFuzzyMultiPhraseSearch(t *testing.T) {
 		next, err := searcher.Next(ctx)
 		var actualIds [][]byte
 		for err == nil && next != nil {
-			actualIds = append(actualIds, next.IndexInternalID)
+			actualIds = append(actualIds, append([]byte(nil), next.IndexInternalID...))
 			ctx.DocumentMatchPool.Put(next)
 			next, err = searcher.Next(ctx)
 		}

@@ -41,6 +41,9 @@ type PhraseSearcher struct {
 	paths        []phrasePath
 	locations    []search.Location
 	initialized  bool
+	done         bool
+	hasLastID    bool
+	lastID       index.IndexInternalID
 	// map a term to a list of fuzzy terms that match it
 	fuzzyTermMatches map[string][]string
 }
@@ -269,29 +272,39 @@ func (s *PhraseSearcher) SetQueryNorm(qnorm float64) {
 }
 
 func (s *PhraseSearcher) Next(ctx *search.SearchContext) (*search.DocumentMatch, error) {
-	if !s.initialized {
-		err := s.initSearchers(ctx)
+	if s.done {
+		return nil, nil
+	}
+	if s.currMust == nil {
+		if s.mustSearcher == nil {
+			s.done = true
+			return nil, nil
+		}
+		var err error
+		s.currMust, err = s.mustSearcher.Next(ctx)
 		if err != nil {
 			return nil, err
 		}
+		s.initialized = true
 	}
 
 	for s.currMust != nil {
 		// check this match against phrase constraints
 		rv := s.checkCurrMustMatch(ctx)
+		if rv != nil {
+			s.lastID = index.NewIndexInternalIDFrom(s.lastID, rv.IndexInternalID)
+			s.hasLastID = true
+			return rv, nil
+		}
 
-		// prepare for next iteration (either loop or subsequent call to Next())
+		// did not satisfy phrase constraints; advance to next candidate
 		err := s.advanceNextMust(ctx)
 		if err != nil {
 			return nil, err
 		}
-
-		// if match satisfied phrase constraints return it as a hit
-		if rv != nil {
-			return rv, nil
-		}
 	}
 
+	s.done = true
 	return nil, nil
 }
 
@@ -507,25 +520,30 @@ func editDistance(p1, p2 uint64) int {
 }
 
 func (s *PhraseSearcher) Advance(ctx *search.SearchContext, ID index.IndexInternalID) (*search.DocumentMatch, error) {
-	if !s.initialized {
-		err := s.initSearchers(ctx)
-		if err != nil {
-			return nil, err
-		}
+	if s.mustSearcher == nil {
+		return nil, nil
 	}
 	if s.currMust != nil {
 		if s.currMust.IndexInternalID.Compare(ID) >= 0 {
 			return s.Next(ctx)
 		}
 		ctx.DocumentMatchPool.Put(s.currMust)
-	}
-	if s.currMust == nil {
+		s.currMust = nil
+	} else if s.done && (!s.hasLastID || ID.Compare(s.lastID) >= 0) {
 		return nil, nil
+	} else if s.hasLastID && ID.Compare(s.lastID) <= 0 {
+		return s.Next(ctx)
 	}
+	s.done = false
+	s.initialized = true
 	var err error
 	s.currMust, err = s.mustSearcher.Advance(ctx, ID)
 	if err != nil {
 		return nil, err
+	}
+	if s.currMust == nil {
+		s.done = true
+		return nil, nil
 	}
 	return s.Next(ctx)
 }

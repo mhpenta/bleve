@@ -52,6 +52,9 @@ type DisjunctionHeapSearcher struct {
 	queryNorm              float64
 	retrieveScoreBreakdown bool
 	initialized            bool
+	pendingBump            bool
+	hasLastID              bool
+	lastID                 index.IndexInternalID
 	searchers              []search.Searcher
 	heap                   []*SearcherCurr
 
@@ -197,6 +200,25 @@ func (s *DisjunctionHeapSearcher) SetQueryNorm(qnorm float64) {
 	}
 }
 
+func (s *DisjunctionHeapSearcher) flushPendingBump(ctx *search.SearchContext) error {
+	if !s.pendingBump {
+		return nil
+	}
+	s.pendingBump = false
+	for _, matchingCurr := range s.matchingCurrs {
+		curr, err := matchingCurr.searcher.Next(ctx)
+		if err != nil {
+			return err
+		}
+		if curr != nil {
+			matchingCurr.curr = curr
+			heap.Push(s, matchingCurr)
+		}
+	}
+	s.matchingCurrs = s.matchingCurrs[:0]
+	return s.updateMatches()
+}
+
 func (s *DisjunctionHeapSearcher) Next(ctx *search.SearchContext) (
 	*search.DocumentMatch, error) {
 	if !s.initialized {
@@ -204,13 +226,15 @@ func (s *DisjunctionHeapSearcher) Next(ctx *search.SearchContext) (
 		if err != nil {
 			return nil, err
 		}
+	} else if s.pendingBump {
+		if err := s.flushPendingBump(ctx); err != nil {
+			return nil, err
+		}
 	}
 
 	var rv *search.DocumentMatch
-	found := false
-	for !found && len(s.matching) > 0 {
+	for len(s.matching) > 0 {
 		if len(s.matching) >= s.min {
-			found = true
 			if s.retrieveScoreBreakdown {
 				// just return score and expl breakdown here, since it is a disjunction over knn searchers,
 				// and the final score and expl is calculated in the knn collector
@@ -219,13 +243,23 @@ func (s *DisjunctionHeapSearcher) Next(ctx *search.SearchContext) (
 				// score this match
 				rv = s.scorer.Score(ctx, s.matching, len(s.matching), s.numSearchers)
 			}
+			s.lastID = index.NewIndexInternalIDFrom(s.lastID, rv.IndexInternalID)
+			s.hasLastID = true
+			for _, matchingCurr := range s.matchingCurrs {
+				if matchingCurr.curr != rv {
+					ctx.DocumentMatchPool.Put(matchingCurr.curr)
+				}
+				matchingCurr.curr = nil
+			}
+			s.matching = s.matching[:0]
+			s.matchingIdxs = s.matchingIdxs[:0]
+			s.pendingBump = true
+			return rv, nil
 		}
 
-		// invoke next on all the matching searchers
+		// Below min: invoke next on all the matching searchers
 		for _, matchingCurr := range s.matchingCurrs {
-			if matchingCurr.curr != rv {
-				ctx.DocumentMatchPool.Put(matchingCurr.curr)
-			}
+			ctx.DocumentMatchPool.Put(matchingCurr.curr)
 			curr, err := matchingCurr.searcher.Next(ctx)
 			if err != nil {
 				return nil, err
@@ -242,15 +276,50 @@ func (s *DisjunctionHeapSearcher) Next(ctx *search.SearchContext) (
 		}
 	}
 
-	return rv, nil
+	return nil, nil
 }
 
 func (s *DisjunctionHeapSearcher) Advance(ctx *search.SearchContext,
 	ID index.IndexInternalID) (*search.DocumentMatch, error) {
 	if !s.initialized {
-		err := s.initSearchers(ctx)
-		if err != nil {
+		block := make([]SearcherCurr, len(s.searchers))
+		for i, searcher := range s.searchers {
+			curr, err := searcher.Advance(ctx, ID)
+			if err != nil {
+				return nil, err
+			}
+			if curr != nil {
+				block[i].searcher = searcher
+				block[i].curr = curr
+				block[i].matchingIdx = i
+				heap.Push(s, &block[i])
+			}
+		}
+		s.initialized = true
+		if err := s.updateMatches(); err != nil {
 			return nil, err
+		}
+		return s.Next(ctx)
+	}
+
+	if s.pendingBump {
+		if s.hasLastID && ID.Compare(s.lastID) <= 0 {
+			if err := s.flushPendingBump(ctx); err != nil {
+				return nil, err
+			}
+		} else {
+			s.pendingBump = false
+			for _, matchingCurr := range s.matchingCurrs {
+				curr, err := matchingCurr.searcher.Advance(ctx, ID)
+				if err != nil {
+					return nil, err
+				}
+				if curr != nil {
+					matchingCurr.curr = curr
+					heap.Push(s, matchingCurr)
+				}
+			}
+			s.matchingCurrs = s.matchingCurrs[:0]
 		}
 	}
 

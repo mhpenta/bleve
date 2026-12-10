@@ -112,7 +112,6 @@ func (s *BooleanSearcher) computeQueryNorm() {
 
 func (s *BooleanSearcher) initSearchers(ctx *search.SearchContext) error {
 	var err error
-	// get all searchers pointing at their first match
 	if s.mustSearcher != nil {
 		if s.currMust != nil {
 			ctx.DocumentMatchPool.Put(s.currMust)
@@ -121,34 +120,55 @@ func (s *BooleanSearcher) initSearchers(ctx *search.SearchContext) error {
 		if err != nil {
 			return err
 		}
-	}
-
-	if s.shouldSearcher != nil {
-		if s.currShould != nil {
-			ctx.DocumentMatchPool.Put(s.currShould)
+		if s.currMust == nil {
+			s.currentID = nil
+			s.initialized = true
+			s.done = true
+			return nil
 		}
-		s.currShould, err = s.shouldSearcher.Next(ctx)
-		if err != nil {
-			return err
-		}
-	}
-
-	if s.mustNotSearcher != nil {
-		if s.currMustNot != nil {
-			ctx.DocumentMatchPool.Put(s.currMustNot)
-		}
-		s.currMustNot, err = s.mustNotSearcher.Next(ctx)
-		if err != nil {
-			return err
-		}
-	}
-
-	if s.mustSearcher != nil && s.currMust != nil {
 		s.currentID = s.currMust.IndexInternalID
-	} else if s.mustSearcher == nil && s.currShould != nil {
-		s.currentID = s.currShould.IndexInternalID
+		if s.shouldSearcher != nil {
+			if s.currShould != nil {
+				ctx.DocumentMatchPool.Put(s.currShould)
+			}
+			s.currShould, err = s.shouldSearcher.Advance(ctx, s.currentID)
+			if err != nil {
+				return err
+			}
+		}
+		if s.mustNotSearcher != nil {
+			if s.currMustNot != nil {
+				ctx.DocumentMatchPool.Put(s.currMustNot)
+			}
+			s.currMustNot, err = s.mustNotSearcher.Advance(ctx, s.currentID)
+			if err != nil {
+				return err
+			}
+		}
 	} else {
-		s.currentID = nil
+		if s.shouldSearcher != nil {
+			if s.currShould != nil {
+				ctx.DocumentMatchPool.Put(s.currShould)
+			}
+			s.currShould, err = s.shouldSearcher.Next(ctx)
+			if err != nil {
+				return err
+			}
+		}
+		if s.currShould != nil {
+			s.currentID = s.currShould.IndexInternalID
+			if s.mustNotSearcher != nil {
+				if s.currMustNot != nil {
+					ctx.DocumentMatchPool.Put(s.currMustNot)
+				}
+				s.currMustNot, err = s.mustNotSearcher.Advance(ctx, s.currentID)
+				if err != nil {
+					return err
+				}
+			}
+		} else {
+			s.currentID = nil
+		}
 	}
 
 	s.initialized = true
@@ -340,10 +360,50 @@ func (s *BooleanSearcher) Advance(ctx *search.SearchContext, ID index.IndexInter
 	}
 
 	if !s.initialized {
-		err := s.initSearchers(ctx)
-		if err != nil {
-			return nil, err
+		var err error
+		if s.mustSearcher != nil {
+			s.currMust, err = s.mustSearcher.Advance(ctx, ID)
+			if err != nil {
+				return nil, err
+			}
+			if s.currMust == nil {
+				s.initialized = true
+				s.done = true
+				return nil, nil
+			}
+			s.currentID = s.currMust.IndexInternalID
+			if s.shouldSearcher != nil {
+				s.currShould, err = s.shouldSearcher.Advance(ctx, s.currentID)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if s.mustNotSearcher != nil {
+				s.currMustNot, err = s.mustNotSearcher.Advance(ctx, s.currentID)
+				if err != nil {
+					return nil, err
+				}
+			}
+		} else if s.shouldSearcher != nil {
+			s.currShould, err = s.shouldSearcher.Advance(ctx, ID)
+			if err != nil {
+				return nil, err
+			}
+			if s.currShould == nil {
+				s.initialized = true
+				s.done = true
+				return nil, nil
+			}
+			s.currentID = s.currShould.IndexInternalID
+			if s.mustNotSearcher != nil {
+				s.currMustNot, err = s.mustNotSearcher.Advance(ctx, s.currentID)
+				if err != nil {
+					return nil, err
+				}
+			}
 		}
+		s.initialized = true
+		return s.Next(ctx)
 	}
 
 	// Advance the searcher only if the cursor is trailing the lookup ID

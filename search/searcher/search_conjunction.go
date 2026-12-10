@@ -41,6 +41,9 @@ type ConjunctionSearcher struct {
 	maxIDIdx    int
 	scorer      *scorer.ConjunctionQueryScorer
 	initialized bool
+	needNext    bool
+	done        bool
+	lastID      index.IndexInternalID
 	options     search.SearcherOptions
 	bytesRead   uint64
 }
@@ -118,20 +121,13 @@ func (s *ConjunctionSearcher) Size() int {
 	return sizeInBytes
 }
 
-func (s *ConjunctionSearcher) initSearchers(ctx *search.SearchContext) error {
-	var err error
-	// get all searchers pointing at their first match
-	for i, searcher := range s.searchers {
-		if s.currs[i] != nil {
-			ctx.DocumentMatchPool.Put(s.currs[i])
-		}
-		s.currs[i], err = searcher.Next(ctx)
-		if err != nil {
-			return err
+func (s *ConjunctionSearcher) resetCurrs(ctx *search.SearchContext) {
+	for i, c := range s.currs {
+		if c != nil {
+			ctx.DocumentMatchPool.Put(c)
+			s.currs[i] = nil
 		}
 	}
-	s.initialized = true
-	return nil
 }
 
 func (s *ConjunctionSearcher) Weight() float64 {
@@ -149,13 +145,27 @@ func (s *ConjunctionSearcher) SetQueryNorm(qnorm float64) {
 }
 
 func (s *ConjunctionSearcher) Next(ctx *search.SearchContext) (*search.DocumentMatch, error) {
-	if !s.initialized {
-		err := s.initSearchers(ctx)
+	if s.done || len(s.searchers) == 0 {
+		return nil, nil
+	}
+	if !s.initialized || s.needNext {
+		s.needNext = false
+		curr, err := s.searchers[0].Next(ctx)
 		if err != nil {
 			return nil, err
 		}
+		s.initialized = true
+		if curr == nil {
+			s.done = true
+			return nil, nil
+		}
+		s.currs[0] = curr
+		s.maxIDIdx = 0
 	}
-	var rv *search.DocumentMatch
+	return s.findMatch(ctx)
+}
+
+func (s *ConjunctionSearcher) findMatch(ctx *search.SearchContext) (*search.DocumentMatch, error) {
 	var err error
 OUTER:
 	for s.maxIDIdx < len(s.currs) && s.currs[s.maxIDIdx] != nil {
@@ -163,13 +173,21 @@ OUTER:
 
 		i := 0
 		for i < len(s.currs) {
-			if s.currs[i] == nil {
-				return nil, nil
-			}
-
 			if i == s.maxIDIdx {
 				i++
 				continue
+			}
+
+			if s.currs[i] == nil {
+				err = s.advanceChild(ctx, i, maxID)
+				if err != nil {
+					return nil, err
+				}
+				if s.currs[i] == nil {
+					s.resetCurrs(ctx)
+					s.done = true
+					return nil, nil
+				}
 			}
 
 			cmp := maxID.Compare(s.currs[i].IndexInternalID)
@@ -190,6 +208,15 @@ OUTER:
 					if err != nil {
 						return nil, err
 					}
+					if s.currs[x] == nil {
+						s.resetCurrs(ctx)
+						s.done = true
+						return nil, nil
+					}
+					if s.currs[x].IndexInternalID.Compare(maxID) > 0 {
+						s.maxIDIdx = x
+						continue OUTER
+					}
 				}
 
 				continue OUTER
@@ -200,38 +227,64 @@ OUTER:
 			if err != nil {
 				return nil, err
 			}
+			if s.currs[i] == nil {
+				s.resetCurrs(ctx)
+				s.done = true
+				return nil, nil
+			}
 
 			// don't bump i, so that we'll examine the just-advanced
 			// currs[i] again
 		}
 
-		// if we get here, a doc matched all readers, so score and add it
-		rv = s.scorer.Score(ctx, s.currs)
-
-		// we know all the searchers are pointing at the same thing
-		// so they all need to be bumped
-		for i, searcher := range s.searchers {
+		// if we get here, a doc matched all readers, so score and return it.
+		// Defer advancing children until the next Next/Advance call so
+		// non-driver children leap directly via Advance instead of Next.
+		rv := s.scorer.Score(ctx, s.currs)
+		s.lastID = index.NewIndexInternalIDFrom(s.lastID, rv.IndexInternalID)
+		for i := range s.currs {
 			if s.currs[i] != rv {
 				ctx.DocumentMatchPool.Put(s.currs[i])
 			}
-			s.currs[i], err = searcher.Next(ctx)
-			if err != nil {
-				return nil, err
-			}
+			s.currs[i] = nil
 		}
-
-		// don't continue now, wait for the next call to Next()
-		break
+		s.needNext = true
+		return rv, nil
 	}
-	return rv, nil
+	s.resetCurrs(ctx)
+	s.done = true
+	return nil, nil
 }
 
 func (s *ConjunctionSearcher) Advance(ctx *search.SearchContext, ID index.IndexInternalID) (*search.DocumentMatch, error) {
-	if !s.initialized {
-		err := s.initSearchers(ctx)
+	if len(s.searchers) == 0 {
+		return nil, nil
+	}
+	if s.done && (len(s.lastID) == 0 || ID.Compare(s.lastID) > 0) {
+		return nil, nil
+	}
+	if !s.initialized || s.needNext || s.done {
+		wasNeedNext := s.needNext
+		s.needNext = false
+		s.done = false
+		var curr *search.DocumentMatch
+		var err error
+		if wasNeedNext && ID.Compare(s.lastID) <= 0 {
+			curr, err = s.searchers[0].Next(ctx)
+		} else {
+			curr, err = s.searchers[0].Advance(ctx, ID)
+		}
 		if err != nil {
 			return nil, err
 		}
+		s.initialized = true
+		if curr == nil {
+			s.done = true
+			return nil, nil
+		}
+		s.currs[0] = curr
+		s.maxIDIdx = 0
+		return s.findMatch(ctx)
 	}
 	for i := range s.searchers {
 		if s.currs[i] != nil && s.currs[i].IndexInternalID.Compare(ID) >= 0 {
@@ -241,8 +294,17 @@ func (s *ConjunctionSearcher) Advance(ctx *search.SearchContext, ID index.IndexI
 		if err != nil {
 			return nil, err
 		}
+		if s.currs[i] == nil {
+			s.resetCurrs(ctx)
+			s.done = true
+			return nil, nil
+		}
+		if s.currs[s.maxIDIdx] == nil || s.currs[i].IndexInternalID.Compare(s.currs[s.maxIDIdx].IndexInternalID) > 0 {
+			s.maxIDIdx = i
+			ID = s.currs[i].IndexInternalID
+		}
 	}
-	return s.Next(ctx)
+	return s.findMatch(ctx)
 }
 
 func (s *ConjunctionSearcher) advanceChild(ctx *search.SearchContext, i int, ID index.IndexInternalID) (err error) {
